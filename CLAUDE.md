@@ -13,6 +13,8 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
 - `services/clock/` — `clock/tick`: time tick on `gorai.<robot_id>.clock.data`.
 - `services/weather/` — `weather/conditions`: weather tick. `docs/weather.md` is the spec; keep
   code and spec in step. Data sources are `Provider`s (`provider.go`); only `none` exists so far.
+- `docs/heating.md` — pool volume, heat-output PromQL, time-to-target method. Update the observed
+  figures there when new heating data changes them.
 - `internal/tick/` — wall-clock-aligned ticking shared by clock and weather.
 - `internal/natstest/` — in-process NATS server and collectors for tests.
 - `services/sampler/` — `sampler/pool`: hourly sample. Controls real equipment (pump program, heat

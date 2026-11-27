@@ -176,6 +176,13 @@ make sample-now                    # run a sample now and watch it
 `SAMPLER_DRY_RUN=true` in `.envrc` to log what a sample would do without touching
 anything.
 
+## Heating
+
+The pool is a ~9,800 gal kidney (24 × 17 ft, 4 ft deep): about 43 kWh per °C. The heat
+pump has been putting in roughly 25–30 kW, so each °C takes a bit under 2 hours before
+losses, while the pump runs. [docs/heating.md](docs/heating.md) has the dimensions, the
+PromQL for heat output, and how to estimate time to target.
+
 ## Ticks on the bus
 
 **Time** (`gorai.pool.clock.data`), once per `interval` (default `1m`) on the
@@ -292,4 +299,7 @@ endpoint, including the failed-write retry path. In the
 - Record pump programs and heat pump faults (arrays) as labelled series.
 - Durable buffering (JetStream) so restarts during a VictoriaMetrics outage lose nothing.
 - Move the recorder into its own repo once a second robot wants it.
+- Heating ETA: measure losses from `sample_pool_temp_c` over several days
+  ([docs/heating.md](docs/heating.md)), then publish a time-to-target and show it in
+  `pool-watch`.
 - Control: pool rules such as "only call for heat while the pump moves at least N GPM".
