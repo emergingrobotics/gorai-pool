@@ -1,29 +1,30 @@
-# Copy to .env (gitignored) and fill in. Used by `make stack-up` and `make run`.
+# Copy to .envrc (gitignored) and fill in. Works with direnv (`direnv allow`), and
+# `make stack-up` / `make run` read it directly, so direnv is optional.
 
 # Pentair Home account. With a live session cached in ~/.config/pentair (from the
 # `pentair login` CLI or an earlier run) the password can stay empty.
-PENTAIR_USERNAME=
-PENTAIR_PASSWORD=
+export PENTAIR_USERNAME=
+export PENTAIR_PASSWORD=
 # Only needed if the account has more than one IntelliFlo 3.
-PENTAIR_DEFAULT_DEVICE=
+export PENTAIR_DEFAULT_DEVICE=
 
 # Aqua Temp / Linked-Go account.
-AQUATEMP_USERNAME=
-AQUATEMP_PASSWORD=
+export AQUATEMP_USERNAME=
+export AQUATEMP_PASSWORD=
 
 # Time zone for the clock tick.
-POOL_TZ=America/Los_Angeles
+export POOL_TZ=America/Los_Angeles
 
 # Host ports (change if something else already uses them).
-NATS_PORT=4222
-NATS_MONITOR_PORT=8222
-VM_PORT=8428
-DASHBOARD_PORT=10101
+export NATS_PORT=4222
+export NATS_MONITOR_PORT=8222
+export VM_PORT=8428
+export DASHBOARD_PORT=10101
 
 # Where NATS and VictoriaMetrics keep their data.
-POOL_DATA_DIR=./data
+export POOL_DATA_DIR=./data
 
 # Run the containers as this user so the data and the Pentair token file stay
 # yours (`id -u` / `id -g`).
-POOL_UID=1000
-POOL_GID=1000
+export POOL_UID=1000
+export POOL_GID=1000

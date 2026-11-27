@@ -27,7 +27,7 @@ Disclaimer: This works for me — that's the entire guarantee. Built with AI in 
 failure and after a reboot.
 
 ```bash
-cp .env.example .env      # fill in the Pentair / Aqua Temp logins (.env is gitignored)
+cp .envrc.example .envrc  # fill in the Pentair / Aqua Temp logins (.envrc is gitignored)
 make stack-up             # build the robot image and start all three
 make stack-status         # containers, recorder health, latest value of every series
 make stack-logs           # follow the robot
@@ -38,17 +38,18 @@ make stack-down           # stop (data stays in ./data)
   `POOL_UID:POOL_GID`, so those files stay yours.
 - The robot mounts `~/.config/pentair` (the `pentair` CLI's session cache), so with a live
   session the Pentair password can stay empty.
-- Host ports are in `.env`: NATS `4222`, NATS monitor `8222` (localhost only),
+- Host ports are in `.envrc`: NATS `4222`, NATS monitor `8222` (localhost only),
   VictoriaMetrics `8428`, dashboard `10101` (localhost only). The robot reaches NATS over
   the stack's own network, so the NATS host port only matters for tools on the host.
-- `.env` is never copied into the image (`.dockerignore`).
+- `.envrc` is never copied into the image (`.dockerignore`). It is direnv-compatible
+  (`direnv allow`), but the `make` targets read it directly, so direnv is optional.
 
 ## Quick start: on the host
 
 ```bash
 make nats-up                        # external NATS bus (JetStream) on :4222, data in ./data/nats
 make vm-up                          # VictoriaMetrics in Docker on :8428, data in ./data/vm
-make run                            # reads .env; connects to NATS_URL; dashboard on :10101
+make run                            # reads .envrc; connects to NATS_URL; dashboard on :10101
 ```
 
 ## Looking at the data

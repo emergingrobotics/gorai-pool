@@ -1,6 +1,6 @@
 # Long-running test stack: a separate NATS bus, VictoriaMetrics, and the robot.
 #
-#   cp .env.example .env    # fill in the Pentair / Aqua Temp logins
+#   cp .envrc.example .envrc  # fill in the Pentair / Aqua Temp logins
 #   make stack-up           # build and start everything (restarts on failure and reboot)
 #   make stack-status       # what is being recorded
 #
@@ -38,7 +38,7 @@ services:
     build: .
     image: gorai-pool:local
     depends_on: [nats, victoriametrics]
-    env_file: .env
+    env_file: .envrc
     environment:
       NATS_URL: nats://nats:4222
       VM_URL: http://victoriametrics:8428

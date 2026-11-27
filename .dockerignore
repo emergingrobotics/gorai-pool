@@ -1,7 +1,8 @@
 # Never send secrets or local data into the image build.
 .env
 .env.*
-!.env.example
+.envrc
+.envrc.*
 data/
 bin/
 .git/
