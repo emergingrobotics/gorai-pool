@@ -178,12 +178,12 @@ func heat(v map[string]any) string {
 	if v["power"] == true {
 		power = "on"
 	}
-	water := "pool " + f(v["pool_temp_c"], "°C")
+	water := "pool " + temp(v["pool_temp_c"])
 	if _, ok := v["pool_temp_c"]; !ok {
-		water = paint("2", fmt.Sprintf("no flow (inlet %s)", f(v["inlet_temp_c"], "°C")))
+		water = paint("2", fmt.Sprintf("no flow (inlet %s)", temp(v["inlet_temp_c"])))
 	}
 	s := fmt.Sprintf("heat %s %v/%v  %s  air %s  target %s  compressor %s",
-		power, v["mode"], v["state"], water, f(v["ambient_temp_c"], "°C"), f(v["target_temp_c"], "°C"), onOff(v["compressor_running"]))
+		power, v["mode"], v["state"], water, temp(v["ambient_temp_c"]), temp(v["target_temp_c"]), onOff(v["compressor_running"]))
 	if v["fault"] == true {
 		s += "  " + paint("31", fmt.Sprintf("FAULT %v", v["faults"]))
 	}
@@ -197,7 +197,7 @@ func sample(v map[string]any) string {
 		head = paint("31", "!! sample FAILED")
 	}
 	s := fmt.Sprintf("%s %v/%v  pool %s  inlet %s  outlet %s  pump %s %s",
-		head, v["mode"], v["trigger"], f(v["pool_temp_c"], "°C"), f(v["inlet_temp_c"], "°C"), f(v["outlet_temp_c"], "°C"),
+		head, v["mode"], v["trigger"], temp(v["pool_temp_c"]), temp(v["inlet_temp_c"]), temp(v["outlet_temp_c"]),
 		f(v["flow_gpm"], "gpm"), f(v["power_w"], "W"))
 	if v["mode"] == "forced" {
 		s += fmt.Sprintf("  run %ss", trim(v["run_s"]))
@@ -258,6 +258,15 @@ func f(v any, unit string) string {
 		return "-"
 	}
 	return trim(v) + unit
+}
+
+// temp shows a °C reading in both units, e.g. "30°C/86°F".
+func temp(v any) string {
+	c, ok := v.(float64)
+	if !ok {
+		return "-"
+	}
+	return trim(c) + "°C/" + trim(c*9/5+32) + "°F"
 }
 
 func trim(v any) string {
