@@ -1,0 +1,140 @@
+# gorai-pool
+
+A [GoRAI](https://github.com/emergingrobotics/gorai) robot for a backyard pool. To
+start, it is a **data-collection bot**: it reads the pool pump and the heat pump from
+their vendor clouds, publishes both on the gorai NATS bus, and records every reading
+into [VictoriaMetrics](https://victoriametrics.com/) for graphing and analysis.
+
+| Part | What it does |
+|---|---|
+| [`gorai-pentair`](https://github.com/emergingrobotics/gorai-pentair) `sensor/pentair-pump` | Pentair IntelliFlo 3 pump: power, speed, flow, running program, alarms. WebSocket push plus a 60s poll. |
+| [`gorai-aquatemp`](https://github.com/emergingrobotics/gorai-aquatemp) `sensor/aquatemp` | Aqua Temp heat pump: water/air/coil temperatures, compressor, operating state, faults. Polled every 2m. |
+| `services/recorder` `recorder/victoriametrics` | Subscribes to both components' `.data` and `.event` subjects and writes them to VictoriaMetrics. |
+
+Disclaimer: This works for me — that's the entire guarantee. Built with AI in the loop, so check your own biases before you love it or hate it on principle. Use at your own risk, fork freely, and don't @ me when it explodes. (But do drop me a note if it helps — pay it forward.)
+
+## Quick start
+
+```bash
+make vm-up                          # VictoriaMetrics in Docker on :8428, data in ./data/vm
+
+export PENTAIR_USERNAME=you@example.com
+export PENTAIR_PASSWORD=...         # optional once a session is cached (see gorai-pentair)
+export AQUATEMP_USERNAME=you@example.com
+export AQUATEMP_PASSWORD=...
+make run                            # embedded NATS on :4222, dashboard on :10101
+```
+
+Then open **vmui** at <http://localhost:8428/vmui> and try:
+
+```promql
+pool_pump_power_w                         # pump power, W
+pool_pump_flow_gpm                        # flow
+heat_pump_inlet_temp_c                    # water in (raw; see pool_temp_c)
+heat_pump_pool_temp_c                     # water temperature, only when flow makes it trustworthy
+heat_pump_state                           # 0 off, 1 idle, 2 heating, 3 cooling, 4 defrosting
+increase(pool_pump_events_total[1d])      # run changes, alarms, source up/down per day
+```
+
+Point at another VictoriaMetrics with `VM_URL=http://host:8428 make run`.
+
+**NATS:** with a local URL (`nats://localhost:4222`) the robot embeds its own NATS
+server. If something else already holds `:4222` (for example `make nats-up` in
+`gorai-pentair`), set `"external": true` under `nats` in `robot.json` to use that
+server instead.
+
+## What gets recorded
+
+The recorder turns each JSON message into samples:
+
+- **Metric name** = source name + field: `power_w` from source `pool_pump` becomes
+  `pool_pump_power_w`.
+- **Numbers** are recorded as-is; **booleans** as `0`/`1` (`pool_pump_running`,
+  `heat_pump_water_flowing`).
+- **Strings** are dropped unless the source maps them to numbers under `enums`
+  (`heat_pump_state`, `heat_pump_mode`, `heat_pump_water_temp_status`) or lists them in
+  `label_fields`, which puts them on every sample as a label (`device_ref`, `device_code`).
+- **Arrays and objects** (pump `programs`, heat pump `faults`) are not recorded yet.
+- **Timestamp** is the message's `ts`, so samples line up with when the device was read.
+  Messages without a parseable `ts` use the time they arrived.
+- **Events** are counted by `kind` into `<source>_events_total{kind="..."}`.
+
+Every sample also carries `robot="pool"` and `source="<name>"`.
+
+The recorder writes its own health on every flush:
+
+| Metric | Meaning |
+|---|---|
+| `gorai_recorder_uptime_seconds` | Heartbeat. **Alert when it goes absent**: push has no scrape `up` signal. |
+| `gorai_recorder_messages_total{source}` | Messages received per source. Flat for a source = that device stopped publishing. |
+| `gorai_recorder_samples_written_total` | Samples accepted by VictoriaMetrics. |
+| `gorai_recorder_write_errors_total` | Failed writes (the batch is kept and retried). |
+| `gorai_recorder_pending_samples` | Samples waiting for the next flush. |
+| `gorai_recorder_dropped_samples_total` | Samples dropped because the buffer exceeded `max_buffer`. |
+| `gorai_recorder_decode_errors_total{source}` | Messages that were not a JSON object. |
+
+## Recorder configuration
+
+```json
+{
+  "name": "recorder", "type": "recorder", "model": "victoriametrics",
+  "attributes": {
+    "victoria_metrics_url": "${VM_URL:-http://localhost:8428}",
+    "flush_interval": "15s",
+    "max_buffer": 100000,
+    "labels": { "site": "home" },
+    "sources": [
+      {
+        "name": "heat_pump",
+        "subject": "gorai.pool.heat-pump.data",
+        "event_subject": "gorai.pool.heat-pump.event",
+        "label_fields": ["device_code"],
+        "enums": { "state": { "off": 0, "idle": 1, "heating": 2 } }
+      }
+    ]
+  }
+}
+```
+
+| Attribute | Default | Notes |
+|---|---|---|
+| `victoria_metrics_url` | required | Base URL (`/api/v1/import/prometheus` is added) or a full import URL |
+| `flush_interval` | `10s` | Minimum `1s` |
+| `max_buffer` | `100000` | Samples held across failed writes before the oldest are dropped |
+| `labels` | | Extra labels on every sample |
+| `sources[].name` | required | Metric prefix and `source` label; `[a-zA-Z_][a-zA-Z0-9_]*` |
+| `sources[].subject` | required | NATS subject; wildcards (`gorai.*.pool-pump.data`) work |
+| `sources[].event_subject` | | Events counted by `kind` |
+| `sources[].label_fields` | | String fields to use as labels. Keep these low-cardinality |
+| `sources[].enums` | | `field -> {string value -> number}` |
+
+Buffering is in memory: a VictoriaMetrics outage is ridden out up to `max_buffer`
+samples, but a robot restart during an outage loses what was pending.
+
+## Deploying to a Raspberry Pi / Orange Pi
+
+```bash
+make deploy DEPLOY_HOST=pi@poolpi        # cross-compiles linux/arm64, copies binary + robot.json
+ssh pi@poolpi 'cd ~/gorai-pool && ./gorai-pool run robot.json'
+```
+
+Run VictoriaMetrics on the same board (official arm64 builds), with its data
+directory on NVMe or eMMC rather than the SD card.
+
+## Development
+
+```bash
+make check        # gofmt, go vet, tests with -race
+```
+
+The recorder tests run a real in-process NATS server against a fake VictoriaMetrics
+endpoint, including the failed-write retry path. In the
+[gorai-all](https://github.com/emergingrobotics/gorai-all) workspace, `go.work` resolves
+`gorai`, `gorai-pentair` and `gorai-aquatemp` to the local checkouts.
+
+## Roadmap
+
+- Record pump programs and heat pump faults (arrays) as labelled series.
+- Durable buffering (JetStream) so restarts during a VictoriaMetrics outage lose nothing.
+- Move the recorder into its own repo once a second robot wants it.
+- Control: pool rules such as "only call for heat while the pump moves at least N GPM".

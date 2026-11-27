@@ -1,0 +1,68 @@
+{
+  "$schema": "https://gorai.dev/schemas/rdl-v2.json",
+  "version": "2",
+  "robot": {
+    "name": "pool",
+    "description": "Pool data-collection bot: pool pump + heat pump, recorded to VictoriaMetrics"
+  },
+  "nats": { "url": "nats://localhost:4222" },
+  "dashboard": { "enabled": true, "listen": ":10101" },
+  "log": { "level": "info", "format": "json" },
+  "components": [
+    {
+      "name": "pool-pump",
+      "type": "sensor",
+      "model": "pentair-pump",
+      "attributes": {
+        "robot_id": "pool",
+        "username": "${PENTAIR_USERNAME}",
+        "password": "${PENTAIR_PASSWORD:-}",
+        "device": "${PENTAIR_DEFAULT_DEVICE:-}",
+        "poll_interval": "60s",
+        "watch": true
+      }
+    },
+    {
+      "name": "heat-pump",
+      "type": "sensor",
+      "model": "aquatemp",
+      "attributes": {
+        "robot_id": "pool",
+        "username": "${AQUATEMP_USERNAME}",
+        "password": "${AQUATEMP_PASSWORD}",
+        "poll_interval": "2m"
+      }
+    }
+  ],
+  "services": [
+    {
+      "name": "recorder",
+      "type": "recorder",
+      "model": "victoriametrics",
+      "attributes": {
+        "victoria_metrics_url": "${VM_URL:-http://localhost:8428}",
+        "flush_interval": "15s",
+        "sources": [
+          {
+            "name": "pool_pump",
+            "subject": "gorai.pool.pool-pump.data",
+            "event_subject": "gorai.pool.pool-pump.event",
+            "label_fields": ["device_ref"]
+          },
+          {
+            "name": "heat_pump",
+            "subject": "gorai.pool.heat-pump.data",
+            "event_subject": "gorai.pool.heat-pump.event",
+            "label_fields": ["device_code"],
+            "enums": {
+              "state": { "unknown": -1, "off": 0, "idle": 1, "heating": 2, "cooling": 3, "defrosting": 4 },
+              "mode": { "off": 0, "heat": 1, "cool": 2, "auto": 3 },
+              "water_temp_status": { "unknown": -1, "valid": 0, "no_flow": 1 }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "discovery": { "enabled": false }
+}

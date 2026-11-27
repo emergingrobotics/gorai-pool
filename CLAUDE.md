@@ -1,0 +1,23 @@
+# gorai-pool
+
+Gorai robot binary for the pool. Currently a data-collection bot: `main.go` blank-imports
+`gorai-pentair/pump` (`sensor/pentair-pump`), `gorai-aquatemp/heatpump` (`sensor/aquatemp`)
+and the local `services/recorder` (`recorder/victoriametrics`); `robot.json` wires them up.
+Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspace.
+
+## Layout
+
+- `main.go` — the manifest (blank imports) + `gorai.Run()`.
+- `robot.json` — RDL. Components publish on `gorai.pool.<name>.data|event` (`robot_id: pool`);
+  the recorder's `sources` must match those subjects.
+- `services/recorder/` — NATS -> VictoriaMetrics bridge.
+  - `config.go` parses attributes (the runtime merges RDL attributes into the top level of conf).
+  - `convert.go` maps one JSON payload to Prometheus text lines with ms timestamps.
+  - `recorder.go` subscriptions, in-memory buffer, flush loop, self metrics, Close() final flush.
+
+## Rules
+
+- No `replace` directives; depend on tagged releases. go.work handles local development.
+- NATS config: `"external": true` means use an existing server; there is no `embedded` key.
+- Recorder output must stay valid for `/api/v1/import/prometheus`; keep label cardinality low.
+- `make check` (gofmt, vet, `go test -race`) before committing.

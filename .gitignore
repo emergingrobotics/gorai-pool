@@ -1,0 +1,24 @@
+# Build output
+/bin/
+/gorai-pool
+
+# Local VictoriaMetrics data (make vm-up) and embedded NATS store
+/data/
+
+# Test and coverage artifacts
+*.test
+*.out
+coverage.*
+
+# Local env and secrets (never commit credentials)
+.env
+.envrc
+*.local
+
+# Editor / OS cruft
+*.swp
+*~
+.DS_Store
+
+.llm/
+vendor/
