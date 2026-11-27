@@ -17,7 +17,7 @@ DEPLOY_HOST  ?=
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-arm64 run test test-race check nats-up nats-down vm-up vm-down vm-logs deploy clean
+.PHONY: help build build-arm64 run test test-race check stack-up stack-down stack-logs stack-status nats-up nats-down vm-up vm-down vm-logs deploy clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -28,8 +28,8 @@ build: ## Build bin/gorai-pool for this host
 build-arm64: ## Cross-compile for a Raspberry Pi / Orange Pi (linux/arm64)
 	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o $(BINARY)-linux-arm64 .
 
-run: build ## Run the robot against NATS_URL (needs NATS, VictoriaMetrics, PENTAIR_* / AQUATEMP_* env)
-	NATS_URL=$(NATS_URL) ./$(BINARY) run $(ROBOT_CONFIG)
+run: build ## Run the robot on this host against NATS_URL (reads .env if present)
+	@set -a; [ -f .env ] && . ./.env; set +a; NATS_URL=$${NATS_URL:-$(NATS_URL)} ./$(BINARY) run $(ROBOT_CONFIG)
 
 test: ## Run unit tests
 	go test ./...
@@ -41,6 +41,21 @@ check: ## gofmt check, go vet, tests with -race
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "gofmt needed"; exit 1; }
 	go vet ./...
 	go test -race ./...
+
+stack-up: ## Build and start NATS + VictoriaMetrics + robot in Docker (needs .env)
+	@test -f .env || { echo "no .env: cp .env.example .env and fill in the logins"; exit 1; }
+	@d=$$(sed -n 's/^POOL_DATA_DIR=//p' .env | grep . || echo ./data); mkdir -p $$d/nats $$d/vm
+	docker compose up -d --build
+
+stack-down: ## Stop the stack (data stays in ./data)
+	docker compose down
+
+stack-logs: ## Follow the robot's logs
+	docker compose logs -f --tail=100 robot
+
+stack-status: ## Show containers and what is being recorded
+	@docker compose ps --format '  {{.Service}}: {{.State}} ({{.Status}})'
+	@python3 scripts/stack_status.py http://localhost:$$(sed -n 's/^VM_PORT=//p' .env 2>/dev/null | grep . || echo 8428)
 
 nats-up: ## Start the external NATS bus (JetStream) in Docker on :4222, monitor :8222
 	mkdir -p $(NATS_DATA)

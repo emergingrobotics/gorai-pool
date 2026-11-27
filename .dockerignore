@@ -1,0 +1,9 @@
+# Never send secrets or local data into the image build.
+.env
+.env.*
+!.env.example
+data/
+bin/
+.git/
+*.test
+*.out

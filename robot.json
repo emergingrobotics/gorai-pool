@@ -46,18 +46,6 @@
       }
     },
     {
-      "name": "weather",
-      "type": "weather",
-      "model": "conditions",
-      "attributes": {
-        "robot_id": "pool",
-        "provider": "none",
-        "tick_interval": "1m",
-        "poll_interval": "10m",
-        "max_age": "90m"
-      }
-    },
-    {
       "name": "recorder",
       "type": "recorder",
       "model": "victoriametrics",
@@ -80,18 +68,6 @@
               "state": { "unknown": -1, "off": 0, "idle": 1, "heating": 2, "cooling": 3, "defrosting": 4 },
               "mode": { "off": 0, "heat": 1, "cool": 2, "auto": 3 },
               "water_temp_status": { "unknown": -1, "valid": 0, "no_flow": 1 }
-            }
-          },
-          {
-            "name": "weather",
-            "subject": "gorai.pool.weather.data",
-            "event_subject": "gorai.pool.weather.event",
-            "label_fields": ["station", "provider"],
-            "enums": {
-              "condition": {
-                "unknown": -1, "clear": 0, "partly_cloudy": 1, "cloudy": 2, "fog": 3, "drizzle": 4,
-                "rain": 5, "heavy_rain": 6, "snow": 7, "sleet": 8, "thunderstorm": 9
-              }
             }
           }
         ]

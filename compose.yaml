@@ -1,0 +1,53 @@
+# Long-running test stack: a separate NATS bus, VictoriaMetrics, and the robot.
+#
+#   cp .env.example .env    # fill in the Pentair / Aqua Temp logins
+#   make stack-up           # build and start everything (restarts on failure and reboot)
+#   make stack-status       # what is being recorded
+#
+# Data lives under POOL_DATA_DIR (default ./data: nats/ and vm/) and survives
+# restarts and rebuilds. Every container runs as POOL_UID:POOL_GID so those
+# files stay yours.
+
+name: gorai-pool
+
+services:
+  nats:
+    image: nats:2.12
+    command: ["-js", "-sd", "/data", "-m", "8222"]
+    user: "${POOL_UID:-1000}:${POOL_GID:-1000}"
+    ports:
+      - "${NATS_PORT:-4222}:4222"
+      - "127.0.0.1:${NATS_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - ${POOL_DATA_DIR:-./data}/nats:/data
+    restart: unless-stopped
+
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.110.0
+    command:
+      - "-storageDataPath=/storage"
+      - "-retentionPeriod=${VM_RETENTION:-2y}"
+    user: "${POOL_UID:-1000}:${POOL_GID:-1000}"
+    ports:
+      - "${VM_PORT:-8428}:8428"
+    volumes:
+      - ${POOL_DATA_DIR:-./data}/vm:/storage
+    restart: unless-stopped
+
+  robot:
+    build: .
+    image: gorai-pool:local
+    depends_on: [nats, victoriametrics]
+    env_file: .env
+    environment:
+      NATS_URL: nats://nats:4222
+      VM_URL: http://victoriametrics:8428
+      # The Pentair session cache. Mounting the pentair CLI's directory reuses
+      # its session, so the password is only needed when that session is dead.
+      PENTAIR_TOKEN_FILE: /pentair/tokens.json
+    volumes:
+      - ${PENTAIR_CONFIG_DIR:-~/.config/pentair}:/pentair
+    user: "${POOL_UID:-1000}:${POOL_GID:-1000}"
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-10101}:10101"
+    restart: unless-stopped

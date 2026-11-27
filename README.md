@@ -10,8 +10,8 @@ into [VictoriaMetrics](https://victoriametrics.com/) for graphing and analysis.
 | [`gorai-pentair`](https://github.com/emergingrobotics/gorai-pentair) `sensor/pentair-pump` | Pentair IntelliFlo 3 pump: power, speed, flow, running program, alarms. WebSocket push plus a 60s poll. |
 | [`gorai-aquatemp`](https://github.com/emergingrobotics/gorai-aquatemp) `sensor/aquatemp` | Aqua Temp heat pump: water/air/coil temperatures, compressor, operating state, faults. Polled every 2m. |
 | `services/clock` `clock/tick` | Time tick on `gorai.pool.clock.data`, on the minute, in UTC and local time. |
-| `services/weather` `weather/conditions` | Weather conditions tick on `gorai.pool.weather.data`. **Spec only for data: no source yet** (`provider: "none"`); see [docs/weather.md](docs/weather.md). |
-| `services/recorder` `recorder/victoriametrics` | Subscribes to the pump, heat pump and weather subjects and writes them to VictoriaMetrics. |
+| `services/recorder` `recorder/victoriametrics` | Subscribes to the pump and heat pump subjects and writes them to VictoriaMetrics. |
+| `services/weather` `weather/conditions` | Weather conditions tick, specified in [docs/weather.md](docs/weather.md). Built but **not in `robot.json`** until a data source is chosen. |
 
 The robot does not embed NATS. It connects to a **separate, external NATS bus**
 (`NATS_URL`, default `nats://localhost:4222`), so the bus outlives robot restarts and
@@ -20,20 +20,40 @@ server can share it.
 
 Disclaimer: This works for me — that's the entire guarantee. Built with AI in the loop, so check your own biases before you love it or hate it on principle. Use at your own risk, fork freely, and don't @ me when it explodes. (But do drop me a note if it helps — pay it forward.)
 
-## Quick start
+## Quick start: the long-running stack
+
+`compose.yaml` runs everything needed to collect data unattended: a separate NATS bus
+(JetStream), VictoriaMetrics (2-year retention) and the robot, each restarting on
+failure and after a reboot.
+
+```bash
+cp .env.example .env      # fill in the Pentair / Aqua Temp logins (.env is gitignored)
+make stack-up             # build the robot image and start all three
+make stack-status         # containers, recorder health, latest value of every series
+make stack-logs           # follow the robot
+make stack-down           # stop (data stays in ./data)
+```
+
+- Data lives in `POOL_DATA_DIR` (`./data/nats`, `./data/vm`). Every container runs as
+  `POOL_UID:POOL_GID`, so those files stay yours.
+- The robot mounts `~/.config/pentair` (the `pentair` CLI's session cache), so with a live
+  session the Pentair password can stay empty.
+- Host ports are in `.env`: NATS `4222`, NATS monitor `8222` (localhost only),
+  VictoriaMetrics `8428`, dashboard `10101` (localhost only). The robot reaches NATS over
+  the stack's own network, so the NATS host port only matters for tools on the host.
+- `.env` is never copied into the image (`.dockerignore`).
+
+## Quick start: on the host
 
 ```bash
 make nats-up                        # external NATS bus (JetStream) on :4222, data in ./data/nats
 make vm-up                          # VictoriaMetrics in Docker on :8428, data in ./data/vm
-
-export PENTAIR_USERNAME=you@example.com
-export PENTAIR_PASSWORD=...         # optional once a session is cached (see gorai-pentair)
-export AQUATEMP_USERNAME=you@example.com
-export AQUATEMP_PASSWORD=...
-make run                            # connects to NATS_URL; dashboard on :10101
+make run                            # reads .env; connects to NATS_URL; dashboard on :10101
 ```
 
-Then open **vmui** at <http://localhost:8428/vmui> and try:
+## Looking at the data
+
+Open **vmui** at <http://localhost:8428/vmui> and try:
 
 ```promql
 pool_pump_power_w                         # pump power, W
@@ -55,8 +75,8 @@ a convenient local one; if another bus already holds `:4222` (for example
 `gorai-pentair`'s `make nats-up`), skip it and use that bus.
 
 **Startup never depends on the clouds.** Both components (v0.2.0+) log in in the
-background: if Pentair or Aqua Temp is unreachable the robot still starts, the clock,
-weather and the other device keep running, and the failing one publishes
+background: if Pentair or Aqua Temp is unreachable the robot still starts, the clock
+and the other device keep running, and the failing one publishes
 `source_down`/`connect_failed` and retries with backoff. A rejected login publishes
 `source_down` (`reauth_required` for the pump, `auth_failed` for the heat pump) once and
 is not retried, so a wrong password cannot lock the account; fix it and restart.
@@ -76,12 +96,9 @@ wall-clock boundary, with every field always present:
 shows a restart. Set the zone with `timezone` in `robot.json` (`POOL_TZ` overrides
 it). The clock tick is not recorded; it exists for rules and other robots on the bus.
 
-**Weather** (`gorai.pool.weather.data`), once per `tick_interval` (default `1m`). Each
-tick re-publishes the latest observation with `observed_at`, `age_s` and `stale`;
-measurements are left out while stale. Until a data source is chosen every tick reads
-`{"ts":"...","provider":"none","stale":true}` and one `source_down`/`no_source` event is
-published. The full payload, units, condition codes, events and the candidate sources
-are in [docs/weather.md](docs/weather.md).
+**Weather** (`gorai.pool.weather.data`) is specified in [docs/weather.md](docs/weather.md)
+and the service is built, but it is **not enabled in `robot.json`** until a data source
+is chosen. With `provider: "none"` it would only publish `stale` ticks.
 
 ## What gets recorded
 
