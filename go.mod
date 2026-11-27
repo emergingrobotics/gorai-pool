@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/emergingrobotics/gorai v0.2.4
-	github.com/emergingrobotics/gorai-aquatemp v0.2.0
+	github.com/emergingrobotics/gorai-aquatemp v0.3.0
 	github.com/emergingrobotics/gorai-pentair v0.2.0
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
@@ -13,7 +13,7 @@ require (
 require (
 	github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op // indirect
 	github.com/coder/websocket v1.8.15 // indirect
-	github.com/emergingrobotics/goaquatemp v0.1.0 // indirect
+	github.com/emergingrobotics/goaquatemp v0.2.0 // indirect
 	github.com/emergingrobotics/gopentair v0.1.0 // indirect
 	github.com/go-chi/chi/v5 v5.1.0 // indirect
 	github.com/google/go-tpm v0.9.8 // indirect

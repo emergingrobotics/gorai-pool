@@ -100,6 +100,9 @@ heat_pump_inlet_temp_c                    # water in (raw; see pool_temp_c)
 heat_pump_pool_temp_c                     # water temperature, only when flow makes it trustworthy
 heat_pump_state                           # 0 off, 1 idle, 2 heating, 3 cooling, 4 defrosting
 increase(pool_pump_events_total[1d])      # run changes, alarms, source up/down per day
+heat_pump_inverter_input_v * heat_pump_compressor_current_a   # rough compressor W (no fan/controls)
+increase(heat_pump_energy_total_kwh[1d])  # heat pump energy per day (Z06; probably kWh, unverified)
+heat_pump_real_power_raw                  # Z04 as reported; unit unverified
 ```
 
 Point at another bus or VictoriaMetrics with
