@@ -18,6 +18,7 @@
         "username": "${PENTAIR_USERNAME}",
         "password": "${PENTAIR_PASSWORD:-}",
         "device": "${PENTAIR_DEFAULT_DEVICE:-}",
+        "token_file": "${PENTAIR_TOKEN_FILE:-}",
         "poll_interval": "60s",
         "watch": true
       }
