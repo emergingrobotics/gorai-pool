@@ -56,6 +56,7 @@
         "at_minute": 0,
         "max_wait": "5m",
         "heat_pump_refresh": "30s",
+        "min_flow_time": "30s",
         "dry_run": "${SAMPLER_DRY_RUN:-false}"
       }
     },

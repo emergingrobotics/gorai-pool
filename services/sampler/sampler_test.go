@@ -137,6 +137,7 @@ func newHarness(t *testing.T, w *world, conf map[string]any) harness {
 	}
 	s := svc.(*Sampler)
 	s.cfg.cleanupDelay = 5 * time.Millisecond
+	s.cfg.minFlowTime = 0 // the fake publishes the heat pump reading right after flow
 	return harness{
 		w: w, s: s, nc: nc,
 		results: natstest.Collect(t, nc, "gorai.pool.sampler.data"),
@@ -172,6 +173,29 @@ func TestForcedSampleTurnsHeatPumpOffAndBackOn(t *testing.T) {
 	}
 	if _, err := h.s.kv.Get(context.Background(), kvKey); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Errorf("marker left behind: %v", err)
+	}
+}
+
+// A heat pump reading taken before water has flowed for min_flow_time is
+// ignored; the next one that is late enough is used.
+func TestHeatReadingMustFollowMinFlowTime(t *testing.T) {
+	h := newHarness(t, &world{heatOn: true, flows: true}, nil)
+	h.s.cfg.minFlowTime = 2 * time.Second
+	h.start(t)
+	go func() {
+		// The fake's own reading arrives ~40ms after flow: too early. Send a
+		// later one, stamped 3s after flow, once the sampler has seen flow.
+		waitFor(t, func() bool { return len(h.w.commands()) >= 2 })
+		time.Sleep(200 * time.Millisecond)
+		b, _ := json.Marshal(map[string]any{
+			"ts": time.Now().Add(3 * time.Second).UTC().Format(time.RFC3339), "water_flowing": true,
+			"water_temp_status": "valid", "pool_temp_c": 27.5,
+		})
+		_ = h.nc.Publish("gorai.pool.heat-pump.data", b)
+	}()
+	h.s.SampleOnce(context.Background(), "manual")
+	if r := h.results.Wait(t, 1)[0]; r["ok"] != true || r["pool_temp_c"] != 27.5 {
+		t.Fatalf("result = %v, want the later reading (27.5)", r)
 	}
 }
 
@@ -311,6 +335,7 @@ func TestConfigErrors(t *testing.T) {
 		"bad minute":   {"program": "Gorai", "at_minute": 61.0},
 		"short wait":   {"program": "Gorai", "max_wait": "5s"},
 		"fast refresh": {"program": "Gorai", "heat_pump_refresh": "5s"},
+		"long settle":  {"program": "Gorai", "min_flow_time": "10m"},
 	} {
 		if _, err := parseConfig(conf); err == nil {
 			t.Errorf("%s: expected an error", name)

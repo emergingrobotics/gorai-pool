@@ -25,6 +25,7 @@ type config struct {
 	program         string        // pump program to run for a forced sample
 	maxWait         time.Duration // longest the pump runs waiting for readings
 	heatRefresh     time.Duration // how often to ask the heat pump for a fresh poll
+	minFlowTime     time.Duration // water must flow this long before a temperature counts
 	maxReadingAge   time.Duration // older component readings count as unknown
 	cleanupAttempts int
 	cleanupDelay    time.Duration
@@ -39,6 +40,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 		heatPumpName:    "heat-pump",
 		maxWait:         5 * time.Minute,
 		heatRefresh:     30 * time.Second,
+		minFlowTime:     30 * time.Second,
 		maxReadingAge:   3 * time.Minute,
 		cleanupAttempts: 4,
 		cleanupDelay:    20 * time.Second,
@@ -84,7 +86,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 		}
 		c.atMinute = int(n)
 	}
-	for key, dst := range map[string]*time.Duration{"max_wait": &c.maxWait, "heat_pump_refresh": &c.heatRefresh} {
+	for key, dst := range map[string]*time.Duration{"max_wait": &c.maxWait, "heat_pump_refresh": &c.heatRefresh, "min_flow_time": &c.minFlowTime} {
 		if s, _ := conf[key].(string); s != "" {
 			d, err := time.ParseDuration(s)
 			if err != nil {
@@ -95,6 +97,9 @@ func parseConfig(conf map[string]any) (*config, error) {
 	}
 	if c.maxWait < 30*time.Second || c.maxWait > 30*time.Minute {
 		return nil, fmt.Errorf("max_wait must be between 30s and 30m")
+	}
+	if c.minFlowTime < 0 || c.minFlowTime >= c.maxWait {
+		return nil, fmt.Errorf("min_flow_time must be at least 0 and less than max_wait")
 	}
 	if c.heatRefresh < 30*time.Second {
 		return nil, fmt.Errorf("heat_pump_refresh must be at least 30s (the heat pump's minimum poll interval)")

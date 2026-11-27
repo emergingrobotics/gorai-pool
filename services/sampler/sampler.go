@@ -143,6 +143,20 @@ func (s *Sampler) Start(ctx context.Context) error {
 		}
 	}
 
+	// Read the marker before anything can start a new sample (which writes its
+	// own marker), and hold the sample lock until the leftover is cleaned up.
+	if s.kv != nil {
+		if mk, ok := s.readMarker(ctx); ok {
+			s.busy.Lock()
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				defer s.busy.Unlock()
+				s.finishUnfinished(runCtx, mk)
+			}()
+		}
+	}
+
 	sub, err := s.conn.Subscribe(s.cfg.triggerSubject, func(m *nats.Msg) {
 		var tick struct {
 			Minute *int `json:"minute"`
@@ -180,13 +194,6 @@ func (s *Sampler) Start(ctx context.Context) error {
 	}
 	s.subs = append(s.subs, sub)
 
-	if s.kv != nil {
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			s.recoverUnfinished(runCtx)
-		}()
-	}
 	s.logger.Info("sampler started", "program", s.cfg.program, "at_minute", s.cfg.atMinute, "dry_run", s.cfg.dryRun)
 	return nil
 }
@@ -283,6 +290,7 @@ func (s *Sampler) sample(ctx context.Context, trigger string) {
 	deadline := time.NewTimer(s.cfg.maxWait)
 	defer deadline.Stop()
 	var refresh <-chan time.Time
+	var flowSince time.Time // ts of the first pump reading with flow
 	for res.pump == nil || res.heat == nil {
 		select {
 		case <-ctx.Done():
@@ -297,8 +305,10 @@ func (s *Sampler) sample(ctx context.Context, trigger string) {
 			}
 			if res.pump == nil {
 				res.pumpAfter = s.now().Sub(pumpStart).Seconds()
+				flowSince = tsOf(m)
 				// Water is moving: ask the heat pump for fresh polls rather
-				// than waiting for its own (2m) interval.
+				// than waiting for its own (2m) interval. The first one lands
+				// when min_flow_time has passed.
 				t := time.NewTicker(s.cfg.heatRefresh)
 				defer t.Stop()
 				refresh = t.C
@@ -308,7 +318,11 @@ func (s *Sampler) sample(ctx context.Context, trigger string) {
 			// from when the water temperature is taken.
 			res.pump = m
 		case m := <-heatCh:
-			if res.heat == nil && after(m, pumpStart) && truthy(m["water_flowing"]) && m["water_temp_status"] == "valid" {
+			// Only trust the water temperature once water has been moving for
+			// min_flow_time, so it is pool water and not water that sat in the
+			// pipe while the pump was off.
+			if res.heat == nil && !flowSince.IsZero() && !tsOf(m).Before(flowSince.Add(s.cfg.minFlowTime)) &&
+				truthy(m["water_flowing"]) && m["water_temp_status"] == "valid" {
 				res.heat = m
 				res.heatAfter = s.now().Sub(pumpStart).Seconds()
 			}
@@ -390,26 +404,31 @@ func (s *Sampler) retry(ctx context.Context, what string, fn func() error) bool 
 	return false
 }
 
-// recoverUnfinished finishes the cleanup of a sample a previous run left
-// behind. The components connect in the background, so it retries until they
-// answer.
-func (s *Sampler) recoverUnfinished(ctx context.Context) {
+// readMarker returns the marker of a sample a previous run left unfinished.
+func (s *Sampler) readMarker(ctx context.Context) (marker, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	entry, err := s.kv.Get(ctx, kvKey)
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
-		return
+		return marker{}, false
 	}
 	if err != nil {
 		s.logger.Warn("read sampler marker", "error", err)
-		return
+		return marker{}, false
 	}
 	var mk marker
 	if json.Unmarshal(entry.Value(), &mk) != nil || mk.Program == "" {
 		_ = s.kv.Delete(ctx, kvKey)
-		return
+		return marker{}, false
 	}
+	return mk, true
+}
+
+// finishUnfinished runs the cleanup of a sample a previous run left behind.
+// The caller holds busy. The components connect in the background, so it
+// retries until they answer.
+func (s *Sampler) finishUnfinished(ctx context.Context, mk marker) {
 	s.logger.Warn("finishing a sample the previous run left unfinished", "program", mk.Program, "started", mk.Started, "heat_pump_was_on", mk.HeatPumpWasOn)
-	s.busy.Lock()
-	defer s.busy.Unlock()
 	for attempt := 0; attempt < 40; attempt++ { // ~20 minutes
 		stopped := s.command(ctx, s.pump, "stop_program", "program", mk.Program) == nil
 		restored := !mk.HeatPumpWasOn || s.command(ctx, s.heatPump, "set_power", "on", true) == nil
@@ -554,11 +573,20 @@ func (s *Sampler) Close(ctx context.Context) error {
 	return nil
 }
 
-// after reports whether a reading's ts is at or after t.
-func after(m map[string]any, t time.Time) bool {
+// tsOf returns a reading's ts, or the zero time if it has none.
+func tsOf(m map[string]any) time.Time {
 	s, _ := m["ts"].(string)
 	ts, err := time.Parse(time.RFC3339, s)
-	return err == nil && !ts.Before(t)
+	if err != nil {
+		return time.Time{}
+	}
+	return ts
+}
+
+// after reports whether a reading's ts is at or after t.
+func after(m map[string]any, t time.Time) bool {
+	ts := tsOf(m)
+	return !ts.IsZero() && !ts.Before(t)
 }
 
 func truthy(v any) bool { b, _ := v.(bool); return b }

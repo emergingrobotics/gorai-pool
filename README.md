@@ -30,10 +30,46 @@ failure and after a reboot.
 ```bash
 cp .envrc.example .envrc  # fill in the Pentair / Aqua Temp logins (.envrc is gitignored)
 make stack-up             # build the robot image and start all three
+make watch                # live view in a second terminal (Ctrl-C to quit)
 make stack-status         # containers, recorder health, latest value of every series
-make stack-logs           # follow the robot
+make stack-logs           # follow the robot's own log
+make sample-now           # run a pool sample now and watch it
 make stack-down           # stop (data stays in ./data)
 ```
+
+### Runbook
+
+1. **Start:** `make stack-up`. Rebuilds the robot from this checkout, so run it again after
+   pulling changes; data in `./data` is kept.
+2. **Watch:** `make watch` in a second terminal (or a `tmux`/`screen` pane, so it keeps
+   going when you disconnect). Times are in `POOL_TZ`. Expect:
+   - `PP` a pump line when it starts/stops or changes program, and once a minute while it runs
+   - `HP` a heat pump line every 2 minutes
+   - `--` a separator at the top of every hour, then `SM sample OK ...` within ~2 minutes
+   - `!!` anything that needs attention (below)
+3. **Check later:** `make stack-status` shows how many hours of data each device has and
+   the latest value of every series; vmui at <http://localhost:8428/vmui> graphs it
+   (`sample_pool_temp_c` is the hourly pool temperature).
+4. **Stop:** `make stack-down`. Stopping mid-sample is safe: the robot gets 3 minutes to
+   stop `Gorai` and turn the heat pump back on, and finishes the job on its next start if
+   it could not.
+
+What a `!!` line means:
+
+| Watcher line | Meaning | Do |
+|---|---|---|
+| `heat_pump_restore_failed` (red background) | A sample turned the heat pump off and could not turn it back on | Check the heat pump in the Aqua Temp app and turn it on |
+| `pool-pump source_down reason=reauth_required` | The Pentair session is dead or the password was rejected | Set `PENTAIR_PASSWORD` in `.envrc`, `make stack-up` |
+| `heat-pump source_down reason=auth_failed` | Aqua Temp rejected the login | Fix `AQUATEMP_PASSWORD`, `make stack-up` |
+| `source_down reason=connect_failed` / `api_error` | Vendor cloud unreachable; retrying on its own | Nothing, unless it lasts |
+| `sample FAILED ... TIMED OUT` | No valid heat pump reading within 5 min (pump and heat pump were still restored) | One-off: ignore. Every hour: `Gorai`'s speed may be too low for the heat pump's flow switch |
+| `sampler sample_skipped reason=...` | A sample did not run (device unavailable, or one already running) | Usually transient |
+| `no ... messages for ...` | A device, or the robot itself (`clock tick`), went quiet | `make stack-status`, `make stack-logs` |
+| `lost the NATS bus` | The stack's NATS is down or restarting | `make stack-status` |
+
+To pause the hourly sampling without stopping data collection, set
+`export SAMPLER_DRY_RUN=true` in `.envrc` and `make stack-up`: samples are then only
+logged, and nothing is switched.
 
 - Data lives in `POOL_DATA_DIR` (`./data/nats`, `./data/vm`). Every container runs as
   `POOL_UID:POOL_GID`, so those files stay yours.
@@ -96,8 +132,11 @@ every hour (`at_minute`) the `sampler` service takes a sample:
   2. Start the pump program **`Gorai`** (a manual program in the Pentair app, at the
      lowest speed that still trips the heat pump's flow switch).
   3. Wait for a pump reading with flow and a heat pump reading with valid water
-     temperature, at most `max_wait` (5m). Once water moves, the heat pump is asked
-     for a fresh poll every 30s instead of waiting for its 2m interval.
+     temperature, at most `max_wait` (5m). A temperature only counts once water has
+     flowed for `min_flow_time` (30s), so it is pool water rather than water that sat
+     in the pipe. Once water moves, the heat pump is asked for a fresh poll every 30s
+     instead of waiting for its 2m interval. The recorded pump flow and power are the
+     latest reading, i.e. settled rather than priming values.
   4. Stop `Gorai`, then turn the heat pump back on if it was on before.
 
 Cleanup (step 4) always runs, even if a step fails or the robot is stopping, and is

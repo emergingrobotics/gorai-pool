@@ -28,3 +28,6 @@ export POOL_DATA_DIR=./data
 # yours (`id -u` / `id -g`).
 export POOL_UID=1000
 export POOL_GID=1000
+
+# Set to true to pause the hourly pump/heat-pump sampling (samples are only logged).
+export SAMPLER_DRY_RUN=false
