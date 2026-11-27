@@ -15,7 +15,18 @@ import (
 // returns a connection to it.
 func Start(t *testing.T) *nats.Conn {
 	t.Helper()
-	srv, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+	return start(t, &natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
+}
+
+// StartJS is Start with JetStream enabled (storage in a temp dir).
+func StartJS(t *testing.T) *nats.Conn {
+	t.Helper()
+	return start(t, &natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, JetStream: true, StoreDir: t.TempDir()})
+}
+
+func start(t *testing.T, opts *natsserver.Options) *nats.Conn {
+	t.Helper()
+	srv, err := natsserver.NewServer(opts)
 	if err != nil {
 		t.Fatal(err)
 	}

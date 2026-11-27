@@ -50,4 +50,7 @@ services:
     user: "${POOL_UID:-1000}:${POOL_GID:-1000}"
     ports:
       - "127.0.0.1:${DASHBOARD_PORT:-10101}:10101"
+    # A stop mid-sample must leave time to stop the pump program and turn the
+    # heat pump back on (the default 10s is not enough).
+    stop_grace_period: 3m
     restart: unless-stopped

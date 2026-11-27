@@ -15,6 +15,8 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
   code and spec in step. Data sources are `Provider`s (`provider.go`); only `none` exists so far.
 - `internal/tick/` — wall-clock-aligned ticking shared by clock and weather.
 - `internal/natstest/` — in-process NATS server and collectors for tests.
+- `services/sampler/` — `sampler/pool`: hourly sample. Controls real equipment (pump program, heat
+  pump power); cleanup must always run. See the README section before changing it.
 - `services/recorder/` — NATS -> VictoriaMetrics bridge.
   - `config.go` parses attributes (the runtime merges RDL attributes into the top level of conf).
   - `convert.go` maps one JSON payload to Prometheus text lines with ms timestamps.

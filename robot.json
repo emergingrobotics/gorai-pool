@@ -47,6 +47,19 @@
       }
     },
     {
+      "name": "sampler",
+      "type": "sampler",
+      "model": "pool",
+      "attributes": {
+        "robot_id": "pool",
+        "program": "Gorai",
+        "at_minute": 0,
+        "max_wait": "5m",
+        "heat_pump_refresh": "30s",
+        "dry_run": "${SAMPLER_DRY_RUN:-false}"
+      }
+    },
+    {
       "name": "recorder",
       "type": "recorder",
       "model": "victoriametrics",
@@ -69,6 +82,15 @@
               "state": { "unknown": -1, "off": 0, "idle": 1, "heating": 2, "cooling": 3, "defrosting": 4 },
               "mode": { "off": 0, "heat": 1, "cool": 2, "auto": 3 },
               "water_temp_status": { "unknown": -1, "valid": 0, "no_flow": 1 }
+            }
+          },
+          {
+            "name": "sample",
+            "subject": "gorai.pool.sampler.data",
+            "event_subject": "gorai.pool.sampler.event",
+            "enums": {
+              "mode": { "observed": 0, "forced": 1 },
+              "trigger": { "schedule": 0, "manual": 1 }
             }
           }
         ]

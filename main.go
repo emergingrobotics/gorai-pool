@@ -31,6 +31,11 @@ import (
 	// Registers "weather"/"conditions".
 	_ "github.com/emergingrobotics/gorai-pool/services/weather"
 
+	// Hourly pool sample: if the pump is off, briefly run a pump program (with
+	// the heat pump off) so the heat pump reads real water temperature.
+	// Registers "sampler"/"pool".
+	_ "github.com/emergingrobotics/gorai-pool/services/sampler"
+
 	// NATS -> VictoriaMetrics recorder. Registers "recorder"/"victoriametrics".
 	_ "github.com/emergingrobotics/gorai-pool/services/recorder"
 )

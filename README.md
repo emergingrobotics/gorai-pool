@@ -10,7 +10,8 @@ into [VictoriaMetrics](https://victoriametrics.com/) for graphing and analysis.
 | [`gorai-pentair`](https://github.com/emergingrobotics/gorai-pentair) `sensor/pentair-pump` | Pentair IntelliFlo 3 pump: power, speed, flow, running program, alarms. WebSocket push plus a 60s poll. |
 | [`gorai-aquatemp`](https://github.com/emergingrobotics/gorai-aquatemp) `sensor/aquatemp` | Aqua Temp heat pump: water/air/coil temperatures, compressor, operating state, faults. Polled every 2m. |
 | `services/clock` `clock/tick` | Time tick on `gorai.pool.clock.data`, on the minute, in UTC and local time. |
-| `services/recorder` `recorder/victoriametrics` | Subscribes to the pump and heat pump subjects and writes them to VictoriaMetrics. |
+| `services/sampler` `sampler/pool` | Hourly pool sample: briefly runs the `Gorai` pump program (heat pump off) so the heat pump reads real water temperature. See [Hourly pool sample](#hourly-pool-sample). |
+| `services/recorder` `recorder/victoriametrics` | Subscribes to the pump, heat pump and sampler subjects and writes them to VictoriaMetrics. |
 | `services/weather` `weather/conditions` | Weather conditions tick, specified in [docs/weather.md](docs/weather.md). Built but **not in `robot.json`** until a data source is chosen. |
 
 The robot does not embed NATS. It connects to a **separate, external NATS bus**
@@ -81,6 +82,57 @@ and the other device keep running, and the failing one publishes
 `source_down`/`connect_failed` and retries with backoff. A rejected login publishes
 `source_down` (`reauth_required` for the pump, `auth_failed` for the heat pump) once and
 is not retried, so a wrong password cannot lock the account; fix it and restart.
+
+## Hourly pool sample
+
+The heat pump only measures pool water while water flows past it. So at the top of
+every hour (`at_minute`) the `sampler` service takes a sample:
+
+- **Pump already running** (any program): nothing is changed. The current pump and
+  heat pump readings are recorded as an `observed` sample.
+- **Pump off**: a `forced` sample.
+  1. Note whether the heat pump is on, and turn it off, so the flow does not start
+     its compressor for a minute or two (short-cycling).
+  2. Start the pump program **`Gorai`** (a manual program in the Pentair app, at the
+     lowest speed that still trips the heat pump's flow switch).
+  3. Wait for a pump reading with flow and a heat pump reading with valid water
+     temperature, at most `max_wait` (5m). Once water moves, the heat pump is asked
+     for a fresh poll every 30s instead of waiting for its 2m interval.
+  4. Stop `Gorai`, then turn the heat pump back on if it was on before.
+
+Cleanup (step 4) always runs, even if a step fails or the robot is stopping, and is
+retried; the robot container gets a 3-minute stop grace period for it. A marker in
+NATS JetStream KV records a sample in progress, so after a crash the robot finishes
+the cleanup on its next start. If the heat pump's state can't be read, no forced sample
+runs (it could not be restored correctly).
+
+A first live run took 83s: the pump primed for ~40s (about 1,100 W), water flowed
+at +44s, the heat pump reported pool water at +74s with its compressor off throughout,
+and both were back to normal at +83s.
+
+Each sample is one message on `gorai.pool.sampler.data`, recorded as `sample_*`:
+
+| Field | Notes |
+|---|---|
+| `mode` | `observed` (0) or `forced` (1) |
+| `trigger` | `schedule` (0) or `manual` (1) |
+| `ok` | Both readings arrived |
+| `pool_temp_c`, `inlet_temp_c`, `outlet_temp_c`, `ambient_temp_c` | From the heat pump reading used |
+| `flow_gpm`, `power_w`, `speed_pct` | The latest pump reading, from when the temperature was taken |
+| `timed_out`, `pump_stopped`, `heat_pump_was_on`, `heat_pump_restored` | Forced samples |
+| `pump_reading_after_s`, `heat_pump_reading_after_s`, `run_s` | Forced samples |
+
+Events on `gorai.pool.sampler.event`: `sample_started`, `sample_done`,
+`sample_incomplete`, `sample_skipped` (with `reason`), `sample_recovered`, and
+**`heat_pump_restore_failed`**, which means the heat pump may have been left off.
+
+```bash
+make sample-now                    # run a sample now and watch it
+```
+
+`sample_pool_temp_c` in vmui gives an hourly pool temperature. Set
+`SAMPLER_DRY_RUN=true` in `.envrc` to log what a sample would do without touching
+anything.
 
 ## Ticks on the bus
 

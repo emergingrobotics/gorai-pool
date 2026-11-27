@@ -1,0 +1,108 @@
+package sampler
+
+import (
+	"fmt"
+	"regexp"
+	"time"
+)
+
+var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+type config struct {
+	robotID string
+	name    string
+
+	// triggerSubject carries the clock tick; a sample starts on the tick whose
+	// minute equals atMinute.
+	triggerSubject string
+	atMinute       int
+
+	pumpName        string // component names, looked up in the runtime's deps
+	heatPumpName    string
+	pumpSubject     string // their .data subjects, watched for fresh readings
+	heatPumpSubject string
+
+	program         string        // pump program to run for a forced sample
+	maxWait         time.Duration // longest the pump runs waiting for readings
+	heatRefresh     time.Duration // how often to ask the heat pump for a fresh poll
+	maxReadingAge   time.Duration // older component readings count as unknown
+	cleanupAttempts int
+	cleanupDelay    time.Duration
+	dryRun          bool
+}
+
+func parseConfig(conf map[string]any) (*config, error) {
+	c := &config{
+		name:            "sampler",
+		atMinute:        0,
+		pumpName:        "pool-pump",
+		heatPumpName:    "heat-pump",
+		maxWait:         5 * time.Minute,
+		heatRefresh:     30 * time.Second,
+		maxReadingAge:   3 * time.Minute,
+		cleanupAttempts: 4,
+		cleanupDelay:    20 * time.Second,
+	}
+	for _, key := range []string{"robot_id", "namespace", "robot_name"} {
+		if s, _ := conf[key].(string); s != "" {
+			c.robotID = s
+			break
+		}
+	}
+	if c.robotID == "" {
+		c.robotID = "robot"
+	}
+	str := func(key string, dst *string) {
+		if s, _ := conf[key].(string); s != "" {
+			*dst = s
+		}
+	}
+	str("name", &c.name)
+	str("pump", &c.pumpName)
+	str("heat_pump", &c.heatPumpName)
+	str("program", &c.program)
+	for field, v := range map[string]string{"robot_id": c.robotID, "name": c.name} {
+		if !tokenPattern.MatchString(v) {
+			return nil, fmt.Errorf("%s %q must match %s", field, v, tokenPattern)
+		}
+	}
+	if c.program == "" {
+		return nil, fmt.Errorf("program is required (the pump program a sample runs, e.g. \"Gorai\")")
+	}
+
+	c.triggerSubject = fmt.Sprintf("gorai.%s.clock.data", c.robotID)
+	c.pumpSubject = fmt.Sprintf("gorai.%s.%s.data", c.robotID, c.pumpName)
+	c.heatPumpSubject = fmt.Sprintf("gorai.%s.%s.data", c.robotID, c.heatPumpName)
+	str("trigger_subject", &c.triggerSubject)
+	str("pump_subject", &c.pumpSubject)
+	str("heat_pump_subject", &c.heatPumpSubject)
+
+	if v, ok := conf["at_minute"]; ok {
+		n, ok := v.(float64)
+		if !ok || n < 0 || n > 59 || n != float64(int(n)) {
+			return nil, fmt.Errorf("at_minute must be a whole number 0-59")
+		}
+		c.atMinute = int(n)
+	}
+	for key, dst := range map[string]*time.Duration{"max_wait": &c.maxWait, "heat_pump_refresh": &c.heatRefresh} {
+		if s, _ := conf[key].(string); s != "" {
+			d, err := time.ParseDuration(s)
+			if err != nil {
+				return nil, fmt.Errorf("%s %q: %w", key, s, err)
+			}
+			*dst = d
+		}
+	}
+	if c.maxWait < 30*time.Second || c.maxWait > 30*time.Minute {
+		return nil, fmt.Errorf("max_wait must be between 30s and 30m")
+	}
+	if c.heatRefresh < 30*time.Second {
+		return nil, fmt.Errorf("heat_pump_refresh must be at least 30s (the heat pump's minimum poll interval)")
+	}
+	if b, ok := conf["dry_run"].(bool); ok {
+		c.dryRun = b
+	} else if s, ok := conf["dry_run"].(string); ok {
+		c.dryRun = s == "true"
+	}
+	return c, nil
+}
