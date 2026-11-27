@@ -11,18 +11,24 @@ into [VictoriaMetrics](https://victoriametrics.com/) for graphing and analysis.
 | [`gorai-aquatemp`](https://github.com/emergingrobotics/gorai-aquatemp) `sensor/aquatemp` | Aqua Temp heat pump: water/air/coil temperatures, compressor, operating state, faults. Polled every 2m. |
 | `services/recorder` `recorder/victoriametrics` | Subscribes to both components' `.data` and `.event` subjects and writes them to VictoriaMetrics. |
 
+The robot does not embed NATS. It connects to a **separate, external NATS bus**
+(`NATS_URL`, default `nats://localhost:4222`), so the bus outlives robot restarts and
+other robots, dashboards or the [gorai-mcp](https://github.com/emergingrobotics/gorai-mcp)
+server can share it.
+
 Disclaimer: This works for me — that's the entire guarantee. Built with AI in the loop, so check your own biases before you love it or hate it on principle. Use at your own risk, fork freely, and don't @ me when it explodes. (But do drop me a note if it helps — pay it forward.)
 
 ## Quick start
 
 ```bash
+make nats-up                        # external NATS bus (JetStream) on :4222, data in ./data/nats
 make vm-up                          # VictoriaMetrics in Docker on :8428, data in ./data/vm
 
 export PENTAIR_USERNAME=you@example.com
 export PENTAIR_PASSWORD=...         # optional once a session is cached (see gorai-pentair)
 export AQUATEMP_USERNAME=you@example.com
 export AQUATEMP_PASSWORD=...
-make run                            # embedded NATS on :4222, dashboard on :10101
+make run                            # connects to NATS_URL; dashboard on :10101
 ```
 
 Then open **vmui** at <http://localhost:8428/vmui> and try:
@@ -36,12 +42,15 @@ heat_pump_state                           # 0 off, 1 idle, 2 heating, 3 cooling,
 increase(pool_pump_events_total[1d])      # run changes, alarms, source up/down per day
 ```
 
-Point at another VictoriaMetrics with `VM_URL=http://host:8428 make run`.
+Point at another bus or VictoriaMetrics with
+`NATS_URL=nats://host:4222 VM_URL=http://host:8428 make run`.
 
-**NATS:** with a local URL (`nats://localhost:4222`) the robot embeds its own NATS
-server. If something else already holds `:4222` (for example `make nats-up` in
-`gorai-pentair`), set `"external": true` under `nats` in `robot.json` to use that
-server instead.
+**NATS:** `robot.json` sets `"external": true`, so the robot never starts its own
+server, even for a `localhost` URL; if no bus is reachable it fails at startup rather
+than silently creating one. Any NATS 2.10+ server with JetStream enabled works
+(the components register on the mesh through JetStream KV). `make nats-up` is just
+a convenient local one; if another bus already holds `:4222` (for example
+`gorai-pentair`'s `make nats-up`), skip it and use that bus.
 
 ## What gets recorded
 
@@ -118,8 +127,9 @@ make deploy DEPLOY_HOST=pi@poolpi        # cross-compiles linux/arm64, copies bi
 ssh pi@poolpi 'cd ~/gorai-pool && ./gorai-pool run robot.json'
 ```
 
-Run VictoriaMetrics on the same board (official arm64 builds), with its data
-directory on NVMe or eMMC rather than the SD card.
+Run NATS (with `-js`) and VictoriaMetrics on the same board, or anywhere on the LAN
+and set `NATS_URL` / `VM_URL`. Both have official arm64 builds; keep their data
+directories on NVMe or eMMC rather than the SD card.
 
 ## Development
 

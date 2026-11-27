@@ -5,7 +5,7 @@
     "name": "pool",
     "description": "Pool data-collection bot: pool pump + heat pump, recorded to VictoriaMetrics"
   },
-  "nats": { "url": "nats://localhost:4222" },
+  "nats": { "url": "${NATS_URL:-nats://localhost:4222}", "external": true },
   "dashboard": { "enabled": true, "listen": ":10101" },
   "log": { "level": "info", "format": "json" },
   "components": [

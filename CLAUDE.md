@@ -18,6 +18,7 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
 ## Rules
 
 - No `replace` directives; depend on tagged releases. go.work handles local development.
-- NATS config: `"external": true` means use an existing server; there is no `embedded` key.
+- NATS is a separate external bus: robot.json sets `"external": true` and `url` from `NATS_URL`.
+  Never switch back to embedded NATS. (There is no `embedded` key in the RDL; `external` is the switch.)
 - Recorder output must stay valid for `/api/v1/import/prometheus`; keep label cardinality low.
 - `make check` (gofmt, vet, `go test -race`) before committing.
