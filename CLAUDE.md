@@ -10,6 +10,11 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
 - `main.go` — the manifest (blank imports) + `gorai.Run()`.
 - `robot.json` — RDL. Components publish on `gorai.pool.<name>.data|event` (`robot_id: pool`);
   the recorder's `sources` must match those subjects.
+- `services/clock/` — `clock/tick`: time tick on `gorai.<robot_id>.clock.data`.
+- `services/weather/` — `weather/conditions`: weather tick. `docs/weather.md` is the spec; keep
+  code and spec in step. Data sources are `Provider`s (`provider.go`); only `none` exists so far.
+- `internal/tick/` — wall-clock-aligned ticking shared by clock and weather.
+- `internal/natstest/` — in-process NATS server and collectors for tests.
 - `services/recorder/` — NATS -> VictoriaMetrics bridge.
   - `config.go` parses attributes (the runtime merges RDL attributes into the top level of conf).
   - `convert.go` maps one JSON payload to Prometheus text lines with ms timestamps.

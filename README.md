@@ -9,7 +9,9 @@ into [VictoriaMetrics](https://victoriametrics.com/) for graphing and analysis.
 |---|---|
 | [`gorai-pentair`](https://github.com/emergingrobotics/gorai-pentair) `sensor/pentair-pump` | Pentair IntelliFlo 3 pump: power, speed, flow, running program, alarms. WebSocket push plus a 60s poll. |
 | [`gorai-aquatemp`](https://github.com/emergingrobotics/gorai-aquatemp) `sensor/aquatemp` | Aqua Temp heat pump: water/air/coil temperatures, compressor, operating state, faults. Polled every 2m. |
-| `services/recorder` `recorder/victoriametrics` | Subscribes to both components' `.data` and `.event` subjects and writes them to VictoriaMetrics. |
+| `services/clock` `clock/tick` | Time tick on `gorai.pool.clock.data`, on the minute, in UTC and local time. |
+| `services/weather` `weather/conditions` | Weather conditions tick on `gorai.pool.weather.data`. **Spec only for data: no source yet** (`provider: "none"`); see [docs/weather.md](docs/weather.md). |
+| `services/recorder` `recorder/victoriametrics` | Subscribes to the pump, heat pump and weather subjects and writes them to VictoriaMetrics. |
 
 The robot does not embed NATS. It connects to a **separate, external NATS bus**
 (`NATS_URL`, default `nats://localhost:4222`), so the bus outlives robot restarts and
@@ -51,6 +53,28 @@ than silently creating one. Any NATS 2.10+ server with JetStream enabled works
 (the components register on the mesh through JetStream KV). `make nats-up` is just
 a convenient local one; if another bus already holds `:4222` (for example
 `gorai-pentair`'s `make nats-up`), skip it and use that bus.
+
+## Ticks on the bus
+
+**Time** (`gorai.pool.clock.data`), once per `interval` (default `1m`) on the
+wall-clock boundary, with every field always present:
+
+```json
+{"ts":"2026-11-27T12:00:00Z","ts_ms":1795780800000,"seq":42,"interval_s":60,
+ "local":"2026-11-27T04:00:00-08:00","tz":"America/Los_Angeles","utc_offset_s":-28800,
+ "date":"2026-11-27","weekday":"friday","hour":4,"minute":0,"second":0,"day_of_year":331}
+```
+
+`seq` restarts at 1 when the robot starts, so a gap shows a missed tick and a reset
+shows a restart. Set the zone with `timezone` in `robot.json` (`POOL_TZ` overrides
+it). The clock tick is not recorded; it exists for rules and other robots on the bus.
+
+**Weather** (`gorai.pool.weather.data`), once per `tick_interval` (default `1m`). Each
+tick re-publishes the latest observation with `observed_at`, `age_s` and `stale`;
+measurements are left out while stale. Until a data source is chosen every tick reads
+`{"ts":"...","provider":"none","stale":true}` and one `source_down`/`no_source` event is
+published. The full payload, units, condition codes, events and the candidate sources
+are in [docs/weather.md](docs/weather.md).
 
 ## What gets recorded
 
@@ -144,6 +168,8 @@ endpoint, including the failed-write retry path. In the
 
 ## Roadmap
 
+- Choose and implement a weather data source ([docs/weather.md](docs/weather.md) lists
+  the options and open questions).
 - Record pump programs and heat pump faults (arrays) as labelled series.
 - Durable buffering (JetStream) so restarts during a VictoriaMetrics outage lose nothing.
 - Move the recorder into its own repo once a second robot wants it.

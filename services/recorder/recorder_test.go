@@ -11,28 +11,10 @@ import (
 	"testing"
 	"time"
 
-	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
-)
 
-func startNATS(t *testing.T) *nats.Conn {
-	t.Helper()
-	srv, err := natsserver.NewServer(&natsserver.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go srv.Start()
-	if !srv.ReadyForConnections(5 * time.Second) {
-		t.Fatal("nats server not ready")
-	}
-	t.Cleanup(srv.Shutdown)
-	nc, err := nats.Connect(srv.ClientURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(nc.Close)
-	return nc
-}
+	"github.com/emergingrobotics/gorai-pool/internal/natstest"
+)
 
 // fakeVM records request bodies and fails the first `failures` writes.
 type fakeVM struct {
@@ -64,13 +46,6 @@ func (f *fakeVM) all() string {
 	return strings.Join(f.bodies, "")
 }
 
-type deps map[string]any
-
-func (d deps) Get(name string) (any, error) { return d[name], nil }
-func (d deps) GetByType(string) ([]any, error) {
-	return nil, nil
-}
-
 func newTestRecorder(t *testing.T, nc *nats.Conn, vmURL string) *Recorder {
 	t.Helper()
 	conf := map[string]any{
@@ -86,7 +61,7 @@ func newTestRecorder(t *testing.T, nc *nats.Conn, vmURL string) *Recorder {
 			},
 		},
 	}
-	svc, err := New(context.Background(), deps{"nats": nc, "logger": slog.New(slog.NewTextHandler(io.Discard, nil))}, conf)
+	svc, err := New(context.Background(), natstest.Deps{"nats": nc, "logger": slog.New(slog.NewTextHandler(io.Discard, nil))}, conf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +91,7 @@ func (r *Recorder) pendingLen() int {
 }
 
 func TestRecorderEndToEnd(t *testing.T) {
-	nc := startNATS(t)
+	nc := natstest.Start(t)
 	vm := &fakeVM{}
 	srv := httptest.NewServer(vm)
 	defer srv.Close()
@@ -164,7 +139,7 @@ func TestRecorderEndToEnd(t *testing.T) {
 }
 
 func TestRecorderRetriesFailedWrite(t *testing.T) {
-	nc := startNATS(t)
+	nc := natstest.Start(t)
 	vm := &fakeVM{failures: 1}
 	srv := httptest.NewServer(vm)
 	defer srv.Close()

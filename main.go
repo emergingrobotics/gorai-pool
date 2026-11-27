@@ -1,7 +1,7 @@
 // Command gorai-pool is a Gorai robot for a backyard pool. To start, it is a
 // data-collection bot: it reads the pool pump and the heat pump from their
-// vendor clouds, publishes both on the gorai NATS bus, and records every
-// reading into VictoriaMetrics.
+// vendor clouds, publishes both on the gorai NATS bus alongside a time tick and
+// a weather conditions tick, and records the readings into VictoriaMetrics.
 //
 // The import list below is the robot manifest: each blank import registers its
 // capability via init(), and gorai.Run() builds the robot that robot.json
@@ -18,6 +18,13 @@ import (
 	// Aqua Temp heat pump. Registers "sensor"/"aquatemp" and publishes on
 	// gorai.<robot_id>.<name>.data / .event.
 	_ "github.com/emergingrobotics/gorai-aquatemp/heatpump"
+
+	// Time tick on gorai.<robot_id>.clock.data. Registers "clock"/"tick".
+	_ "github.com/emergingrobotics/gorai-pool/services/clock"
+
+	// Weather conditions tick on gorai.<robot_id>.weather.data (spec:
+	// docs/weather.md). No data source yet. Registers "weather"/"conditions".
+	_ "github.com/emergingrobotics/gorai-pool/services/weather"
 
 	// NATS -> VictoriaMetrics recorder. Registers "recorder"/"victoriametrics".
 	_ "github.com/emergingrobotics/gorai-pool/services/recorder"
