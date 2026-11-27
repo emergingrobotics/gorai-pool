@@ -54,6 +54,13 @@ than silently creating one. Any NATS 2.10+ server with JetStream enabled works
 a convenient local one; if another bus already holds `:4222` (for example
 `gorai-pentair`'s `make nats-up`), skip it and use that bus.
 
+**Startup never depends on the clouds.** Both components (v0.2.0+) log in in the
+background: if Pentair or Aqua Temp is unreachable the robot still starts, the clock,
+weather and the other device keep running, and the failing one publishes
+`source_down`/`connect_failed` and retries with backoff. A rejected login publishes
+`source_down` (`reauth_required` for the pump, `auth_failed` for the heat pump) once and
+is not retried, so a wrong password cannot lock the account; fix it and restart.
+
 ## Ticks on the bus
 
 **Time** (`gorai.pool.clock.data`), once per `interval` (default `1m`) on the
