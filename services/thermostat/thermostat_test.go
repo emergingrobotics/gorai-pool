@@ -14,14 +14,18 @@ import (
 
 // fakePump records the commands it receives.
 type fakePump struct {
-	mu   sync.Mutex
-	cmds []string
+	mu       sync.Mutex
+	cmds     []string
+	programs []any // "program" of each start_program
 }
 
 func (p *fakePump) DoCommand(_ context.Context, cmd map[string]any) (map[string]any, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cmds = append(p.cmds, cmd["command"].(string))
+	if cmd["command"] == "start_program" {
+		p.programs = append(p.programs, cmd["program"])
+	}
 	return map[string]any{"status": "ok", "confirmed": true}, nil
 }
 
@@ -327,5 +331,168 @@ func TestConfig(t *testing.T) {
 	}
 	if c.pttF != 88 || c.minFilter != 6*time.Hour || c.pumpSubject != "gorai.pool.pool-pump.data" {
 		t.Fatalf("config = %+v", c)
+	}
+}
+
+// around is a window from 1h before to 1h after now, in the test's time zone.
+func around(now time.Time) string {
+	loc, _ := time.LoadLocation("America/Regina")
+	return now.Add(-time.Hour).In(loc).Format("15:04") + "-" + now.Add(time.Hour).In(loc).Format("15:04")
+}
+
+// sample publishes a sampler result.
+func (h *harness) sample(at time.Duration, poolC float64) {
+	h.send("gorai.pool.sampler.data", at, map[string]any{"ok": true, "water_flowing": true, "pool_temp_c": poolC})
+}
+
+func swimConf() map[string]any {
+	return map[string]any{"swim_windows": []any{around(time.Now())}, "heat_program": "Afternoon20"}
+}
+
+func TestSwimWindowStartsHeatingWhenCold(t *testing.T) {
+	h := newHarness(t, swimConf())
+	h.pumpReading(-2*time.Minute, false, "")
+	h.sample(-time.Minute, 30.5) // 86.9°F: at or below 88 - 1
+	h.settle()
+	if got := h.pump.commands(); len(got) != 1 || got[0] != "start_program" || h.pump.programs[0] != "Afternoon20" {
+		t.Fatalf("pump commands = %v %v, want start_program Afternoon20", got, h.pump.programs)
+	}
+	waitKinds(t, h.events, "heat_started")
+	// A second reading inside start_cooldown does not start it again.
+	h.pumpReading(-30*time.Second, false, "")
+	h.settle()
+	if got := h.pump.commands(); len(got) != 1 {
+		t.Fatalf("pump commands = %v, want one start", got)
+	}
+	// It heats, then stops at PTT.
+	h.pumpReading(-25*time.Second, true, "Afternoon20")
+	h.pumpReading(10*time.Second, true, "Afternoon20")
+	h.heatReading(15*time.Second, 31.5)
+	h.settle()
+	if got := h.pump.commands(); len(got) != 2 || got[1] != "stop" {
+		t.Fatalf("pump commands = %v, want start then stop", got)
+	}
+}
+
+func TestSwimWindowLeavesPoolWithinMargin(t *testing.T) {
+	h := newHarness(t, swimConf())
+	h.pumpReading(-2*time.Minute, false, "")
+	h.sample(-time.Minute, 31.0) // 87.8°F: below PTT but above 87°F
+	h.settle()
+	if got := h.pump.commands(); len(got) != 0 {
+		t.Fatalf("pump commands = %v, want none within restart_margin_f", got)
+	}
+}
+
+func TestNoStartOutsideSwimWindowOrWithOldSample(t *testing.T) {
+	h := newHarness(t, map[string]any{"no_swim_windows": around(time.Now())})
+	h.pumpReading(-2*time.Minute, false, "")
+	h.sample(-time.Minute, 28.0)
+	h.settle()
+	if got := h.pump.commands(); len(got) != 0 {
+		t.Fatalf("pump commands = %v, want none in a no-swim window", got)
+	}
+
+	h2 := newHarness(t, swimConf())
+	h2.pumpReading(-2*time.Minute, false, "")
+	h2.sample(-2*time.Hour, 28.0) // older than max_sample_age
+	h2.settle()
+	if got := h2.pump.commands(); len(got) != 0 {
+		t.Fatalf("pump commands = %v, want none from a stale sample", got)
+	}
+}
+
+func TestNoSwimWindowStopsAnyProgram(t *testing.T) {
+	h := newHarness(t, map[string]any{"no_swim_windows": around(time.Now())})
+	h.pumpReading(-2*time.Minute, true, "Afternoon20") // cold or not: no temperature at all
+	h.settle()
+	if got := h.pump.commands(); len(got) != 1 || got[0] != "stop" {
+		t.Fatalf("pump commands = %v, want [stop]", got)
+	}
+	waitKinds(t, h.events, "no_swim_window", "pump_stopped")
+}
+
+func TestNoSwimWindowWaitsForFiltration(t *testing.T) {
+	h := newHarness(t, map[string]any{"no_swim_windows": around(time.Now()), "min_filter_hours": 1.0})
+	h.pumpReading(-2*time.Minute, true, "Afternoon20")
+	h.pumpReading(-time.Minute, true, "Afternoon20")
+	h.settle()
+	if got := h.pump.commands(); len(got) != 0 {
+		t.Fatalf("pump commands = %v, want none before filtration is met", got)
+	}
+	waitKinds(t, h.events, "stop_deferred")
+	if ev := h.events.Wait(t, 1)[0]; ev["deferred"] != "no_swim_window" {
+		t.Fatalf("stop_deferred = %v", ev)
+	}
+}
+
+func TestNoSwimWindowLeavesSamplerAlone(t *testing.T) {
+	h := newHarness(t, map[string]any{"no_swim_windows": around(time.Now())})
+	h.pumpReading(-2*time.Minute, true, "Gorai")
+	h.settle()
+	if got := h.pump.commands(); len(got) != 0 {
+		t.Fatalf("pump commands = %v, want none for the sampler's program", got)
+	}
+}
+
+func TestHeatingRunEndsWithSwimWindow(t *testing.T) {
+	h := newHarness(t, swimConf())
+	h.pumpReading(-2*time.Minute, false, "")
+	h.sample(-time.Minute, 30.0)
+	h.settle()
+	h.pumpReading(-30*time.Second, true, "Afternoon20")
+	h.settle()
+	// Two hours later the swimming window is over and the pool is still cold.
+	h.th.mu.Lock()
+	later := time.Now().Add(2 * time.Hour)
+	h.th.now = func() time.Time { return later }
+	h.th.mu.Unlock()
+	h.send("gorai.pool.clock.data", 0, map[string]any{"minute": 0.0})
+	h.settle()
+	if got := h.pump.commands(); len(got) != 2 || got[1] != "stop" {
+		t.Fatalf("pump commands = %v, want start then stop", got)
+	}
+	waitKinds(t, h.events, "heat_started", "swim_window_ended", "pump_stopped")
+}
+
+func TestScheduleRunOutsideWindowsIsLeftAlone(t *testing.T) {
+	h := newHarness(t, nil)
+	h.pumpReading(-2*time.Minute, true, "Afternoon20")
+	h.heatReading(-time.Minute, 30.0) // cold, no windows: nothing to do
+	h.settle()
+	if got := h.pump.commands(); len(got) != 0 {
+		t.Fatalf("pump commands = %v, want none", got)
+	}
+}
+
+func TestWindowConfig(t *testing.T) {
+	for name, conf := range map[string]map[string]any{
+		"overlap":         {"swim_windows": "12:00-19:00", "no_swim_windows": "18:00-09:00", "heat_program": "A"},
+		"no heat program": {"swim_windows": "12:00-19:00"},
+		"sampler program": {"swim_windows": "12:00-19:00", "heat_program": "Gorai"},
+		"bad format":      {"swim_windows": "noon to seven", "heat_program": "A"},
+		"empty window":    {"no_swim_windows": "09:00-09:00"},
+		"bad margin":      {"restart_margin_f": 20.0},
+	} {
+		conf["ptt_f"] = 88.0
+		if _, err := parseConfig(conf); err == nil {
+			t.Errorf("%s: parseConfig(%v) = nil error", name, conf)
+		}
+	}
+	c, err := parseConfig(map[string]any{"ptt_f": 88.0, "swim_windows": []any{"12:00-19:00"},
+		"no_swim_windows": []any{"21:00-09:00"}, "heat_program": "Afternoon20"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for minute, want := range map[int][2]bool{
+		12 * 60: {true, false}, 18*60 + 59: {true, false}, 19 * 60: {false, false},
+		21 * 60: {false, true}, 0: {false, true}, 8*60 + 59: {false, true}, 9 * 60: {false, false},
+	} {
+		if got := [2]bool{inAny(c.swim, minute), inAny(c.noSwim, minute)}; got != want {
+			t.Errorf("minute %d: swim/no_swim = %v, want %v", minute, got, want)
+		}
+	}
+	if c.restartMarginF != 1 {
+		t.Errorf("restart_margin_f default = %v, want 1", c.restartMarginF)
 	}
 }

@@ -189,7 +189,7 @@ energy. The thermostat:
 2. When such a reading is at or above PTT while a program runs, sends the pump
    `stop`. Pentair schedules start it again later; the check repeats each time.
 3. **Filtration first**: it does not stop a program until the pump has run
-   `min_filter_hours` (2; `0` stops at once) today, in the robot's `timezone`. Until then it
+   `min_filter_hours` (1; `0` stops at once) today, in the robot's `timezone`. Until then it
    publishes `stop_deferred` and the heat pump keeps heating past PTT. Run time is
    counted from the pump's readings and kept in NATS KV across restarts.
 4. Never touches the heat pump, and leaves the sampler's forced sample (and its
@@ -199,10 +199,29 @@ energy. The thermostat:
 The heat pump reads in 0.5°C steps, so 88°F (31.1°C) trips at the 31.5°C reading
 (88.7°F); set 87.8°F to stop at 31.0°C.
 
+### Swimming windows
+
+Daily time ranges in the robot's `timezone`, set in `robot.json` as `"HH:MM-HH:MM"`
+lists (a range may cross midnight; the two kinds must not overlap):
+
+| Window | `robot.json` | What the thermostat does |
+|---|---|---|
+| Swimming | `swim_windows` (`12:00-19:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`Afternoon20`, 30 gpm). The PTT stop above ends the run. A run it started is stopped when the window ends. |
+| Never swimming | `no_swim_windows` (`21:00-09:00`) | Never starts the pump. Stops any running program (Pentair schedules included), whatever the temperature, once the day's filtration is met. |
+| Neither | | Only the PTT stop. |
+
+- With the pump off, the only pool temperature is the sampler's hourly reading, so a cold
+  pool is noticed at most an hour late; a reading older than `max_sample_age` (90m) never
+  starts heating. The sampler keeps sampling in every window.
+- The sampler's `Gorai` program and a sample in progress are always left alone.
+- After a start it waits `start_cooldown` (10m) before starting again.
+
 State is published every minute on `gorai.pool.thermostat.data` and recorded as
 `thermostat_*` (`ptt_f`, `pool_temp_c`, `at_target`, `filter_s`, `filter_met`,
-`pump_running`). Events on `gorai.pool.thermostat.event`: `ptt_reached`,
-`pump_stopped`, `stop_failed`, `stop_deferred`, `ptt_changed`.
+`pump_running`, `in_swim_window`, `in_no_swim_window`, `heating_run`). Events on
+`gorai.pool.thermostat.event`: `heat_started`, `start_failed`, the reason for a stop
+(`ptt_reached`, `no_swim_window`, `swim_window_ended`) followed by `pump_stopped` or
+`stop_failed`, `stop_deferred` (with the stop it held back in `deferred`), `ptt_changed`.
 `pool-watch` shows a `TH` line when its state changes.
 
 Change PTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; edit `ptt_f` in `robot.json` to keep it):
@@ -358,8 +377,8 @@ endpoint, including the failed-write retry path. In the
 - Record pump programs and heat pump faults (arrays) as labelled series.
 - Durable buffering (JetStream) so restarts during a VictoriaMetrics outage lose nothing.
 - Move the recorder into its own repo once a second robot wants it.
-- Thermostat, part 2: start the heating program when the pool falls below PTT minus a
-  margin, within allowed hours (warm afternoons) and a daily run-time or kWh budget.
+- Thermostat: a daily run-time or kWh budget for heating; per-weekday windows; sampling
+  more often than hourly inside a swimming window.
 - Heating ETA: measure losses from `sample_pool_temp_c` over several days
   ([docs/heating.md](docs/heating.md)), then publish a time-to-target and show it in
   `pool-watch`.

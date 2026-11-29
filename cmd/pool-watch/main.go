@@ -223,7 +223,8 @@ func sample(v map[string]any) string {
 // thermostat prints the thermostat's state when something in it changes (it
 // publishes every minute).
 func (w *watcher) thermostat(v map[string]any) {
-	key := fmt.Sprintf("%v|%v|%v|%v", v["ptt_f"], v["at_target"], v["filter_met"], v["pump_running"])
+	key := fmt.Sprintf("%v|%v|%v|%v|%v|%v|%v", v["ptt_f"], v["at_target"], v["filter_met"], v["pump_running"],
+		v["in_swim_window"], v["in_no_swim_window"], v["heating_run"])
 	w.mu.Lock()
 	changed := key != w.lastTherm
 	w.lastTherm = key
@@ -240,6 +241,15 @@ func (w *watcher) thermostat(v map[string]any) {
 	}
 	filter := fmt.Sprintf("filtered %s/%s today", hours(v["filter_s"]), hours(v["min_filter_s"]))
 	s := fmt.Sprintf("thermostat PTT %v°F  %s  %s", trim(v["ptt_f"]), pool, filter)
+	switch {
+	case v["in_swim_window"] == true:
+		s += "  swim window"
+	case v["in_no_swim_window"] == true:
+		s += "  no-swim window"
+	}
+	if v["heating_run"] == true {
+		s += paint("33", "  HEATING")
+	}
 	line("TH", s)
 }
 
@@ -250,7 +260,7 @@ func hours(v any) string {
 
 var alarming = map[string]bool{
 	"source_down": true, "alarm": true, "sample_incomplete": true, "sample_skipped": true,
-	"heat_pump_restore_failed": true, "stop_failed": true,
+	"heat_pump_restore_failed": true, "stop_failed": true, "start_failed": true,
 }
 
 // boring events are already visible in the data lines.
@@ -263,7 +273,7 @@ func event(src string, v map[string]any) {
 	}
 	var extra []string
 	for _, k := range []string{"reason", "mode", "program", "program_name", "from", "to", "raised", "alarm_bits", "heat_pump_was_on",
-		"ptt_f", "from_f", "to_f", "error"} {
+		"ptt_f", "from_f", "to_f", "deferred", "start_at_or_below_f", "error"} {
 		if x, ok := v[k]; ok {
 			extra = append(extra, fmt.Sprintf("%s=%v", k, x))
 		}

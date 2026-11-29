@@ -5,6 +5,7 @@ import (
 	"math"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -30,6 +31,86 @@ type config struct {
 	location           *time.Location
 	commandTimeout     time.Duration
 	samplerProgramName string // the sampler's program: never stopped by the thermostat
+
+	samplerDataSubj string   // sampler results: the pool temperature while the pump is off
+	swim            []window // swimming windows: heat (start heatProgram) when the pool is cold
+	noSwim          []window // never-swimming windows: stop any program once filtration is met
+	heatProgram     string   // Pentair program started to heat in a swimming window
+	restartMarginF  float64  // start heating at or below PTT minus this (°F)
+	startCooldown   time.Duration
+	maxSampleAge    time.Duration // older pool temperatures do not start heating
+}
+
+// window is a daily time range in local time, [start, end) in minutes after
+// midnight; end < start crosses midnight.
+type window struct{ start, end int }
+
+func (w window) contains(minute int) bool {
+	if w.start < w.end {
+		return minute >= w.start && minute < w.end
+	}
+	return minute >= w.start || minute < w.end
+}
+
+func (w window) String() string {
+	return fmt.Sprintf("%02d:%02d-%02d:%02d", w.start/60, w.start%60, w.end/60, w.end%60)
+}
+
+func inAny(ws []window, minute int) bool {
+	for _, w := range ws {
+		if w.contains(minute) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseWindows reads "HH:MM-HH:MM" or a list of them.
+func parseWindows(v any) ([]window, error) {
+	var items []string
+	switch x := v.(type) {
+	case nil:
+		return nil, nil
+	case string:
+		if x == "" {
+			return nil, nil
+		}
+		items = strings.Split(x, ",")
+	case []any:
+		for _, e := range x {
+			s, ok := e.(string)
+			if !ok {
+				return nil, fmt.Errorf("%v is not a \"HH:MM-HH:MM\" string", e)
+			}
+			items = append(items, s)
+		}
+	case []string:
+		items = x
+	default:
+		return nil, fmt.Errorf("want \"HH:MM-HH:MM\" or a list of them")
+	}
+	var out []window
+	for _, it := range items {
+		a, b, ok := strings.Cut(strings.TrimSpace(it), "-")
+		if !ok {
+			return nil, fmt.Errorf("%q: want HH:MM-HH:MM", it)
+		}
+		start, err1 := clockMinute(a)
+		end, err2 := clockMinute(b)
+		if err1 != nil || err2 != nil || start == end {
+			return nil, fmt.Errorf("%q: want HH:MM-HH:MM with different start and end", it)
+		}
+		out = append(out, window{start, end})
+	}
+	return out, nil
+}
+
+func clockMinute(s string) (int, error) {
+	t, err := time.Parse("15:04", strings.TrimSpace(s))
+	if err != nil {
+		return 0, err
+	}
+	return t.Hour()*60 + t.Minute(), nil
 }
 
 func parseConfig(conf map[string]any) (*config, error) {
@@ -45,6 +126,9 @@ func parseConfig(conf map[string]any) (*config, error) {
 		location:           time.Local,
 		commandTimeout:     2 * time.Minute,
 		samplerProgramName: "Gorai",
+		restartMarginF:     1,
+		startCooldown:      10 * time.Minute,
+		maxSampleAge:       90 * time.Minute,
 	}
 	for _, key := range []string{"robot_id", "namespace", "robot_name"} {
 		if s, _ := conf[key].(string); s != "" {
@@ -85,10 +169,12 @@ func parseConfig(conf map[string]any) (*config, error) {
 	c.pumpSubject = fmt.Sprintf("gorai.%s.%s.data", c.robotID, c.pumpName)
 	c.heatPumpSubject = fmt.Sprintf("gorai.%s.%s.data", c.robotID, heatPumpName)
 	c.samplerEventSubj = fmt.Sprintf("gorai.%s.%s.event", c.robotID, samplerName)
+	c.samplerDataSubj = fmt.Sprintf("gorai.%s.%s.data", c.robotID, samplerName)
 	c.tickSubject = fmt.Sprintf("gorai.%s.clock.data", c.robotID)
 	str("pump_subject", &c.pumpSubject)
 	str("heat_pump_subject", &c.heatPumpSubject)
 	str("sampler_event_subject", &c.samplerEventSubj)
+	str("sampler_data_subject", &c.samplerDataSubj)
 	str("tick_subject", &c.tickSubject)
 
 	if h, ok, err := number(conf["min_filter_hours"]); err != nil {
@@ -101,6 +187,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 	}
 	for key, dst := range map[string]*time.Duration{
 		"min_flow_time": &c.minFlowTime, "max_reading_age": &c.maxReadingAge, "stop_cooldown": &c.stopCooldown,
+		"start_cooldown": &c.startCooldown, "max_sample_age": &c.maxSampleAge,
 	} {
 		if s, _ := conf[key].(string); s != "" {
 			d, err := time.ParseDuration(s)
@@ -118,6 +205,39 @@ func parseConfig(conf map[string]any) (*config, error) {
 	}
 	if c.stopCooldown < 30*time.Second {
 		return nil, fmt.Errorf("stop_cooldown must be at least 30s")
+	}
+	if c.startCooldown < time.Minute {
+		return nil, fmt.Errorf("start_cooldown must be at least 1m")
+	}
+	if c.maxSampleAge < 10*time.Minute {
+		return nil, fmt.Errorf("max_sample_age must be at least 10m")
+	}
+
+	if c.swim, err = parseWindows(conf["swim_windows"]); err != nil {
+		return nil, fmt.Errorf("swim_windows: %w", err)
+	}
+	if c.noSwim, err = parseWindows(conf["no_swim_windows"]); err != nil {
+		return nil, fmt.Errorf("no_swim_windows: %w", err)
+	}
+	for m := 0; m < 24*60; m++ {
+		if inAny(c.swim, m) && inAny(c.noSwim, m) {
+			return nil, fmt.Errorf("swim_windows and no_swim_windows overlap at %02d:%02d", m/60, m%60)
+		}
+	}
+	str("heat_program", &c.heatProgram)
+	if len(c.swim) > 0 && c.heatProgram == "" {
+		return nil, fmt.Errorf("heat_program is required with swim_windows: the pump program to start for heating")
+	}
+	if c.heatProgram != "" && c.heatProgram == c.samplerProgramName {
+		return nil, fmt.Errorf("heat_program must not be the sampler's program %q", c.samplerProgramName)
+	}
+	if m, ok, err := number(conf["restart_margin_f"]); err != nil {
+		return nil, fmt.Errorf("restart_margin_f: %w", err)
+	} else if ok {
+		if m < 0 || m > 10 {
+			return nil, fmt.Errorf("restart_margin_f must be between 0 and 10")
+		}
+		c.restartMarginF = m
 	}
 	if s, _ := conf["timezone"].(string); s != "" {
 		loc, err := time.LoadLocation(s)

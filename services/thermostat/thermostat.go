@@ -15,6 +15,19 @@
 //   - Pentair schedules start the pump again later; each time water flows the
 //     check repeats after the settle time.
 //
+// Time windows (daily, local time):
+//
+//   - swim_windows: when people may swim. If the pool is at or below PTT minus
+//     restart_margin_f and the pump is off, start heat_program to heat it; the
+//     PTT check above stops it. With the pump off the pool temperature comes
+//     from the sampler's hourly reading (at most max_sample_age old). A run the
+//     thermostat started is stopped when the swimming window ends.
+//   - no_swim_windows: nobody swims. Any program (other than the sampler's) is
+//     stopped, whatever the temperature, once the day's filtration is met. The
+//     thermostat never starts the pump here; the sampler still reads the
+//     temperature.
+//   - Outside both: only the PTT stop applies.
+//
 // Safeguards:
 //
 //   - Filtration: a program is not stopped until the pump has run
@@ -85,6 +98,9 @@ type Thermostat struct {
 	stopping      bool
 	lastStop      time.Time
 	deferredOnRun bool // stop_deferred is published once per run, not per reading
+	starting      bool
+	lastStart     time.Time
+	ownRun        bool // the current run was started by the thermostat to heat
 
 	kv     jetstream.KeyValue // nil when JetStream is unavailable
 	subs   []*nats.Subscription
@@ -163,6 +179,7 @@ func (t *Thermostat) Start(ctx context.Context) error {
 		{t.cfg.pumpSubject, func(m *nats.Msg) { t.onPump(decode(m)) }},
 		{t.cfg.heatPumpSubject, func(m *nats.Msg) { t.onHeat(decode(m)) }},
 		{t.cfg.samplerEventSubj, func(m *nats.Msg) { t.onSampler(decode(m)) }},
+		{t.cfg.samplerDataSubj, func(m *nats.Msg) { t.onSample(decode(m)) }},
 		{t.cfg.tickSubject, func(*nats.Msg) { t.onTick() }},
 		{t.commandSubject, t.onCommand},
 	}
@@ -176,7 +193,9 @@ func (t *Thermostat) Start(ctx context.Context) error {
 		t.subs = append(t.subs, sub)
 		t.mu.Unlock()
 	}
-	t.logger.Info("thermostat started", "ptt_f", t.cfg.pttF, "min_filter_hours", t.cfg.minFilter.Hours())
+	t.logger.Info("thermostat started", "ptt_f", t.cfg.pttF, "min_filter_hours", t.cfg.minFilter.Hours(),
+		"swim_windows", fmt.Sprint(t.cfg.swim), "no_swim_windows", fmt.Sprint(t.cfg.noSwim),
+		"heat_program", t.cfg.heatProgram, "restart_margin_f", t.cfg.restartMarginF)
 	return nil
 }
 
@@ -202,6 +221,7 @@ func (t *Thermostat) onPump(m map[string]any) {
 		}
 		t.filterTime += gap
 	}
+	wasRunning := t.pumpRunning
 	t.pumpRunning, t.pumpAt = running, ts
 	if name, _ := m["active_program_name"].(string); name != "" || !running {
 		t.pumpProgram = name
@@ -213,6 +233,12 @@ func (t *Thermostat) onPump(m map[string]any) {
 	case t.flowSince.IsZero():
 		t.flowSince = ts
 	}
+	// A heating run is over when the pump goes from running to off, or never
+	// started at all.
+	if !running && (wasRunning || ts.Sub(t.lastStart) > 5*time.Minute) {
+		t.ownRun = false
+	}
+	t.evaluateLocked()
 }
 
 // onHeat acts on a heat pump reading.
@@ -235,32 +261,139 @@ func (t *Thermostat) onHeat(m map[string]any) {
 		return // water in the pipe, not the pool
 	}
 	t.poolC, t.poolAt = &pool, ts
-	pttC := fToC(t.pttF)
-	t.reached = pool >= pttC
-	if !t.reached || !t.pumpRunning {
+	t.reached = pool >= fToC(t.pttF)
+	t.evaluateLocked()
+}
+
+// onSample takes the pool temperature from a sampler result: with the pump
+// off it is the only reading of the pool.
+func (t *Thermostat) onSample(m map[string]any) {
+	if m == nil || !truthy(m["ok"]) || !truthy(m["water_flowing"]) {
+		return
+	}
+	pool, ok := m["pool_temp_c"].(float64)
+	ts := tsOr(m, time.Time{})
+	if !ok || ts.IsZero() {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if ts.Before(t.poolAt) {
+		return
+	}
+	t.poolC, t.poolAt = &pool, ts
+	t.reached = pool >= fToC(t.pttF)
+	t.evaluateLocked()
+}
+
+// windowLocked says which window now is in: "swim", "no_swim" or "".
+func (t *Thermostat) windowLocked(now time.Time) string {
+	lt := now.In(t.cfg.location)
+	m := lt.Hour()*60 + lt.Minute()
+	switch {
+	case inAny(t.cfg.swim, m):
+		return "swim"
+	case inAny(t.cfg.noSwim, m):
+		return "no_swim"
+	}
+	return ""
+}
+
+// reachedThisRunLocked: the latest pool reading is pool water from the
+// current run (not the pipe, not an earlier run), recent, and at or above PTT.
+func (t *Thermostat) reachedThisRunLocked(now time.Time) bool {
+	return t.reached && !t.flowSince.IsZero() && !t.poolAt.Before(t.flowSince.Add(t.cfg.minFlowTime)) &&
+		now.Sub(t.poolAt) <= t.cfg.maxReadingAge
+}
+
+// evaluateLocked decides whether to stop or start the pump. It runs on every
+// pump, heat pump and sampler reading and on every clock tick. Caller holds mu.
+func (t *Thermostat) evaluateLocked() {
+	now := t.now()
+	if t.stopping || t.starting || t.samplerBusy(now) {
+		return
+	}
+	win := t.windowLocked(now)
+	if t.pumpRunning {
+		if t.pumpProgram != "" && t.pumpProgram == t.cfg.samplerProgramName {
+			return // the sampler stops its own program
+		}
+		var reason string
+		switch {
+		case t.reachedThisRunLocked(now):
+			reason = "ptt_reached"
+		case win == "no_swim":
+			reason = "no_swim_window"
+		case t.ownRun && win != "swim":
+			reason = "swim_window_ended"
+		default:
+			return
+		}
+		if now.Sub(t.lastStop) < t.cfg.stopCooldown {
+			return
+		}
+		fields := map[string]any{"reason": reason, "ptt_f": t.pttF, "program": t.pumpProgram}
+		if t.poolC != nil {
+			fields["pool_temp_c"] = *t.poolC
+		}
+		if t.filterTime < t.cfg.minFilter {
+			if !t.deferredOnRun {
+				t.deferredOnRun = true
+				fields["deferred"] = reason
+				fields["reason"] = "filtration"
+				fields["filter_s"] = math.Round(t.filterTime.Seconds())
+				fields["min_filter_s"] = t.cfg.minFilter.Seconds()
+				t.event("stop_deferred", fields)
+			}
+			return
+		}
+		t.stopping, t.lastStop = true, now
+		t.event(reason, fields)
+		t.wg.Add(1)
+		go t.stop(fields)
 		return
 	}
 
-	fields := map[string]any{"pool_temp_c": pool, "ptt_f": t.pttF, "program": t.pumpProgram}
-	switch {
-	case t.stopping || now.Sub(t.lastStop) < t.cfg.stopCooldown:
-		return
-	case t.samplerBusy(now) || (t.pumpProgram != "" && t.pumpProgram == t.cfg.samplerProgramName):
-		return // the sampler stops its own program
-	case t.filterTime < t.cfg.minFilter:
-		if !t.deferredOnRun {
-			t.deferredOnRun = true
-			fields["reason"] = "filtration"
-			fields["filter_s"] = math.Round(t.filterTime.Seconds())
-			fields["min_filter_s"] = t.cfg.minFilter.Seconds()
-			t.event("stop_deferred", fields)
-		}
+	// Pump off: heat only in a swimming window, from a recent pool reading, and
+	// only when the pump's own state is known.
+	if win != "swim" || t.poolC == nil || t.pumpAt.IsZero() || now.Sub(t.pumpAt) > t.cfg.maxReadingAge {
 		return
 	}
-	t.stopping, t.lastStop = true, now
-	t.event("ptt_reached", fields)
+	if now.Sub(t.poolAt) > t.cfg.maxSampleAge || *t.poolC > fToC(t.pttF-t.cfg.restartMarginF) {
+		return
+	}
+	if now.Sub(t.lastStart) < t.cfg.startCooldown || now.Sub(t.lastStop) < t.cfg.stopCooldown {
+		return
+	}
+	fields := map[string]any{"pool_temp_c": *t.poolC, "ptt_f": t.pttF, "program": t.cfg.heatProgram,
+		"start_at_or_below_f": t.pttF - t.cfg.restartMarginF}
+	t.starting, t.lastStart = true, now
 	t.wg.Add(1)
-	go t.stop(fields)
+	go t.start(fields)
+}
+
+// start starts the heating program.
+func (t *Thermostat) start(fields map[string]any) {
+	defer t.wg.Done()
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.runCtx), t.cfg.commandTimeout)
+	defer cancel()
+	reply, err := t.pump.DoCommand(ctx, map[string]any{"command": "start_program", "program": t.cfg.heatProgram})
+	if err == nil && reply["status"] == "error" {
+		err = fmt.Errorf("%v", reply["error"])
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.starting = false
+	t.lastStart = t.now()
+	if err != nil {
+		fields["error"] = err.Error()
+		t.event("start_failed", fields)
+		t.logger.Warn("start heating failed", "program", t.cfg.heatProgram, "error", err)
+		return
+	}
+	t.ownRun = true
+	t.event("heat_started", fields)
+	t.logger.Info("pool below target in a swimming window: heating", "pool_temp_c", fields["pool_temp_c"], "program", t.cfg.heatProgram)
 }
 
 // stop sends the pump "stop" (whatever program is running).
@@ -282,7 +415,8 @@ func (t *Thermostat) stop(fields map[string]any) {
 	} else {
 		fields["confirmed"] = reply["status"] == "ok"
 		t.event("pump_stopped", fields)
-		t.logger.Info("pool at target: pump stopped", "pool_temp_c", fields["pool_temp_c"], "ptt_f", fields["ptt_f"], "program", fields["program"])
+		t.ownRun = false
+		t.logger.Info("pump stopped", "reason", fields["reason"], "pool_temp_c", fields["pool_temp_c"], "ptt_f", fields["ptt_f"], "program", fields["program"])
 	}
 	t.mu.Unlock()
 }
@@ -307,6 +441,7 @@ func (t *Thermostat) samplerBusy(now time.Time) bool {
 func (t *Thermostat) onTick() {
 	t.mu.Lock()
 	t.rollDay(t.now())
+	t.evaluateLocked()
 	st := t.stateLocked()
 	day, ft := t.day, t.filterTime
 	t.mu.Unlock()
@@ -317,13 +452,23 @@ func (t *Thermostat) onTick() {
 func (t *Thermostat) stateLocked() map[string]any {
 	now := t.now()
 	st := map[string]any{
-		"ts":           now.UTC().Format(time.RFC3339),
-		"ptt_f":        t.pttF,
-		"ptt_c":        round2(fToC(t.pttF)),
-		"pump_running": t.pumpRunning,
-		"filter_s":     math.Round(t.filterTime.Seconds()),
-		"min_filter_s": t.cfg.minFilter.Seconds(),
-		"filter_met":   t.filterTime >= t.cfg.minFilter,
+		"ts":                  now.UTC().Format(time.RFC3339),
+		"ptt_f":               t.pttF,
+		"ptt_c":               round2(fToC(t.pttF)),
+		"pump_running":        t.pumpRunning,
+		"filter_s":            math.Round(t.filterTime.Seconds()),
+		"min_filter_s":        t.cfg.minFilter.Seconds(),
+		"filter_met":          t.filterTime >= t.cfg.minFilter,
+		"in_swim_window":      false,
+		"in_no_swim_window":   false,
+		"heating_run":         t.ownRun,
+		"start_at_or_below_f": t.pttF - t.cfg.restartMarginF,
+	}
+	switch t.windowLocked(now) {
+	case "swim":
+		st["in_swim_window"] = true
+	case "no_swim":
+		st["in_no_swim_window"] = true
 	}
 	if t.poolC != nil {
 		st["pool_temp_c"] = *t.poolC

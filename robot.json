@@ -66,7 +66,11 @@
       "attributes": {
         "robot_id": "pool",
         "ptt_f": 88,
-        "min_filter_hours": 2,
+        "min_filter_hours": 1,
+        "swim_windows": ["12:00-19:00"],
+        "no_swim_windows": ["21:00-09:00"],
+        "heat_program": "Afternoon20",
+        "restart_margin_f": 1,
         "min_flow_time": "30s",
         "max_reading_age": "10m",
         "stop_cooldown": "3m",
