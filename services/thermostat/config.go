@@ -28,7 +28,6 @@ type config struct {
 	samplerBusyMax     time.Duration // a sample_started with no end counts as over after this
 	maxRunGap          time.Duration // longest gap between running pump readings counted as run time
 	location           *time.Location
-	dryRun             bool
 	commandTimeout     time.Duration
 	samplerProgramName string // the sampler's program: never stopped by the thermostat
 }
@@ -37,7 +36,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 	c := &config{
 		name:               "thermostat",
 		pumpName:           "pool-pump",
-		minFilter:          6 * time.Hour,
+		minFilter:          2 * time.Hour,
 		minFlowTime:        30 * time.Second,
 		maxReadingAge:      10 * time.Minute,
 		stopCooldown:       3 * time.Minute,
@@ -126,11 +125,6 @@ func parseConfig(conf map[string]any) (*config, error) {
 			return nil, fmt.Errorf("timezone %q: %w", s, err)
 		}
 		c.location = loc
-	}
-	if b, ok := conf["dry_run"].(bool); ok {
-		c.dryRun = b
-	} else if s, ok := conf["dry_run"].(string); ok {
-		c.dryRun = s == "true"
 	}
 	return c, nil
 }

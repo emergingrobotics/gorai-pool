@@ -195,7 +195,7 @@ energy. The thermostat:
 2. When such a reading is at or above PTT while a program runs, sends the pump
    `stop`. Pentair schedules start it again later; the check repeats each time.
 3. **Filtration first**: it does not stop a program until the pump has run
-   `POOL_MIN_FILTER_HOURS` (default 6) today, local time (`POOL_TZ`). Until then it
+   `POOL_MIN_FILTER_HOURS` (default 2, `0` to stop at once) today, local time (`POOL_TZ`). Until then it
    publishes `stop_deferred` and the heat pump keeps heating past PTT. Run time is
    counted from the pump's readings and kept in NATS KV across restarts.
 4. Never touches the heat pump, and leaves the sampler's forced sample (and its
@@ -205,14 +205,10 @@ energy. The thermostat:
 The heat pump reads in 0.5°C steps, so 88°F (31.1°C) trips at the 31.5°C reading
 (88.7°F); set 87.8°F to stop at 31.0°C.
 
-It starts in **dry run** (`THERMOSTAT_DRY_RUN=true`): it publishes `stop_dry_run`
-where it would have stopped the pump. Set it to `false` in `.envrc` and
-`make stack-up` to let it act.
-
 State is published every minute on `gorai.pool.thermostat.data` and recorded as
 `thermostat_*` (`ptt_f`, `pool_temp_c`, `at_target`, `filter_s`, `filter_met`,
-`pump_running`, `dry_run`). Events on `gorai.pool.thermostat.event`: `ptt_reached`,
-`pump_stopped`, `stop_failed`, `stop_deferred`, `stop_dry_run`, `ptt_changed`.
+`pump_running`). Events on `gorai.pool.thermostat.event`: `ptt_reached`,
+`pump_stopped`, `stop_failed`, `stop_deferred`, `ptt_changed`.
 `pool-watch` shows a `TH` line when its state changes.
 
 Change PTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; set `POOL_PTT_F` to keep it):

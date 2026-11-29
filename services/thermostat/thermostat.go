@@ -24,7 +24,6 @@
 //   - The sampler's forced sample (its program, or between its sample_started
 //     and sample_done/sample_incomplete events) is never interfered with.
 //   - The heat pump is never commanded: its power and target are left alone.
-//   - dry_run publishes "stop_dry_run" instead of stopping anything.
 //
 // State goes to gorai.<robot_id>.<name>.data on every clock tick; events to
 // gorai.<robot_id>.<name>.event. Commands on gorai.<robot_id>.<name>.command
@@ -177,7 +176,7 @@ func (t *Thermostat) Start(ctx context.Context) error {
 		t.subs = append(t.subs, sub)
 		t.mu.Unlock()
 	}
-	t.logger.Info("thermostat started", "ptt_f", t.cfg.pttF, "min_filter_hours", t.cfg.minFilter.Hours(), "dry_run", t.cfg.dryRun)
+	t.logger.Info("thermostat started", "ptt_f", t.cfg.pttF, "min_filter_hours", t.cfg.minFilter.Hours())
 	return nil
 }
 
@@ -257,10 +256,6 @@ func (t *Thermostat) onHeat(m map[string]any) {
 			t.event("stop_deferred", fields)
 		}
 		return
-	case t.cfg.dryRun:
-		t.lastStop = now
-		t.event("stop_dry_run", fields)
-		return
 	}
 	t.stopping, t.lastStop = true, now
 	t.event("ptt_reached", fields)
@@ -329,7 +324,6 @@ func (t *Thermostat) stateLocked() map[string]any {
 		"filter_s":     math.Round(t.filterTime.Seconds()),
 		"min_filter_s": t.cfg.minFilter.Seconds(),
 		"filter_met":   t.filterTime >= t.cfg.minFilter,
-		"dry_run":      t.cfg.dryRun,
 	}
 	if t.poolC != nil {
 		st["pool_temp_c"] = *t.poolC

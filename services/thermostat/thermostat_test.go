@@ -236,17 +236,6 @@ func TestLeavesSamplerAlone(t *testing.T) {
 	}
 }
 
-func TestDryRun(t *testing.T) {
-	h := newHarness(t, map[string]any{"dry_run": "true"})
-	h.pumpReading(-5*time.Minute, true, "Afternoon20")
-	h.heatReading(-4*time.Minute, 33.0)
-	h.settle()
-	if got := h.pump.commands(); len(got) != 0 {
-		t.Fatalf("pump commands = %v, want none in dry run", got)
-	}
-	waitKinds(t, h.events, "stop_dry_run")
-}
-
 func TestCooldownBetweenStops(t *testing.T) {
 	h := newHarness(t, nil)
 	h.pumpReading(-5*time.Minute, true, "Afternoon20")

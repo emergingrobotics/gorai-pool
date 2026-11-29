@@ -223,7 +223,7 @@ func sample(v map[string]any) string {
 // thermostat prints the thermostat's state when something in it changes (it
 // publishes every minute).
 func (w *watcher) thermostat(v map[string]any) {
-	key := fmt.Sprintf("%v|%v|%v|%v|%v", v["ptt_f"], v["at_target"], v["filter_met"], v["pump_running"], v["dry_run"])
+	key := fmt.Sprintf("%v|%v|%v|%v", v["ptt_f"], v["at_target"], v["filter_met"], v["pump_running"])
 	w.mu.Lock()
 	changed := key != w.lastTherm
 	w.lastTherm = key
@@ -240,9 +240,6 @@ func (w *watcher) thermostat(v map[string]any) {
 	}
 	filter := fmt.Sprintf("filtered %s/%s today", hours(v["filter_s"]), hours(v["min_filter_s"]))
 	s := fmt.Sprintf("thermostat PTT %v°F  %s  %s", trim(v["ptt_f"]), pool, filter)
-	if v["dry_run"] == true {
-		s += paint("33", "  DRY RUN")
-	}
 	line("TH", s)
 }
 

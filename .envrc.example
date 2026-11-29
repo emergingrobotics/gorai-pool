@@ -34,11 +34,9 @@ export SAMPLER_DRY_RUN=false
 
 # Pool thermostat: stop the pump once the pool reaches PTT (°F), but only after
 # the pump has run POOL_MIN_FILTER_HOURS today. The heat pump's own target
-# (HPTT) is set separately, higher. Starts in dry run: it only logs what it
-# would stop until THERMOSTAT_DRY_RUN=false.
+# (HPTT) is set separately, higher.
 export POOL_PTT_F=88
-export POOL_MIN_FILTER_HOURS=6
-export THERMOSTAT_DRY_RUN=true
+export POOL_MIN_FILTER_HOURS=2
 
 # `make deploy`: cross-compile and copy the robot (binary + robot.json) to
 # ~/gorai-pool/ on this host over ssh/scp. CPU is the host's: amd64 or arm64.

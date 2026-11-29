@@ -67,12 +67,11 @@
       "attributes": {
         "robot_id": "pool",
         "ptt_f": "${POOL_PTT_F:-88}",
-        "min_filter_hours": "${POOL_MIN_FILTER_HOURS:-6}",
+        "min_filter_hours": "${POOL_MIN_FILTER_HOURS:-2}",
         "min_flow_time": "30s",
         "max_reading_age": "10m",
         "stop_cooldown": "3m",
-        "timezone": "${POOL_TZ:-America/Los_Angeles}",
-        "dry_run": "${THERMOSTAT_DRY_RUN:-true}"
+        "timezone": "${POOL_TZ:-America/Los_Angeles}"
       }
     },
     {
