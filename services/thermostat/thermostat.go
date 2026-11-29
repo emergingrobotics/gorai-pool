@@ -103,7 +103,7 @@ type Thermostat struct {
 	deferredOnRun bool // stop_deferred is published once per run, not per reading
 	starting      bool
 	lastStart     time.Time
-	ownRun        bool // the current run was started by the thermostat to heat
+	ownRun        bool     // the current run was started by the thermostat to heat
 	swimDay       string   // local date swimToday applies to ("" = no override)
 	swimToday     []window // that day's swimming windows, in place of cfg.swim
 

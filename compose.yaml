@@ -1,7 +1,9 @@
-# Long-running test stack: a separate NATS bus, VictoriaMetrics, and the robot.
+# Dev/test stack: a separate NATS bus, VictoriaMetrics, and the robot. The pool
+# host runs the same stack under systemd instead (make install-services / deploy);
+# installing that removes these containers there.
 #
 #   cp .envrc.example .envrc  # fill in the Pentair / Aqua Temp logins
-#   make stack-up           # build and start everything (restarts on failure and reboot)
+#   make stack-up           # build and start everything (restarts on failure)
 #   make stack-status       # what is being recorded
 #
 # Data lives under POOL_DATA_DIR (default ./data: nats/ and vm/) and survives

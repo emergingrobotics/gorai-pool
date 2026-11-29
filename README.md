@@ -24,9 +24,11 @@ Disclaimer: This works for me — that's the entire guarantee. Built with AI in 
 
 ## Quick start: the long-running stack
 
-`compose.yaml` runs everything needed to collect data unattended: a separate NATS bus
-(JetStream), VictoriaMetrics (2-year retention) and the robot, each restarting on
-failure and after a reboot.
+The pool host (nano1) runs the stack as systemd services, set up by `make
+install-services` and updated by `make deploy`: see
+[Running on the pool host](#running-on-the-pool-host-systemd). `compose.yaml` is the same
+stack in Docker for a dev machine: a separate NATS bus (JetStream), VictoriaMetrics
+(2-year retention) and the robot, each restarting on failure.
 
 ```bash
 cp .envrc.example .envrc  # fill in the Pentair / Aqua Temp logins (.envrc is gitignored)
@@ -347,43 +349,61 @@ The recorder writes its own health on every flush:
 Buffering is in memory: a VictoriaMetrics outage is ridden out up to `max_buffer`
 samples, but a robot restart during an outage loses what was pending.
 
-## Deploying to another host (Jetson Nano, Raspberry Pi, a Linux PC)
+## Running on the pool host (systemd)
 
-Set the target in `.envrc`:
+The host that drives the equipment (nano1, or any Linux amd64/arm64 box with systemd)
+runs three services, all enabled at boot and restarted if they exit:
+
+| Unit | What | Where |
+|---|---|---|
+| `nats-server` | NATS 2.12.15, JetStream, `:4222` (monitor `127.0.0.1:8222`) | data in `$DATA_DIR/nats` |
+| `victoriametrics` | VictoriaMetrics 1.110.0, `:8428`, 2y retention | data in `$DATA_DIR/vm` |
+| `gorai-pool` | the robot: `/opt/gorai-pool/gorai-pool run /opt/gorai-pool/robot.json` | Pentair session in `$DATA_DIR/pentair` |
+
+All three run as the `gorai` system user. The logins are in `/etc/gorai-pool/env`
+(root:gorai, 0640), taken from the `PENTAIR_*` and `AQUATEMP_*` lines of `.envrc`.
+Stopping the robot gives a running sample 3 minutes to finish (`TimeoutStopSec`).
+
+Set the host in `.envrc`:
 
 ```bash
-export GORAI_POOL_HOST=nano1     # ssh host or user@host
-export GORAI_POOL_CPU=arm64      # amd64 or arm64
+export GORAI_POOL_HOST=nano1               # ssh host or user@host
+export GORAI_POOL_CPU=arm64                # amd64 or arm64
+export GORAI_POOL_DATA_DIR=/data/gorai-pool
 ```
 
 ```bash
-make build-cross                 # bin/gorai-pool-linux-$GORAI_POOL_CPU (static, CGO off)
-make deploy                      # build-cross, then scp binary + robot.json to ~/gorai-pool/
-ssh nano1 'cd ~/gorai-pool && ./gorai-pool run robot.json'
+make install-services   # once, and after changing .envrc logins or versions (sudo password there)
+make deploy             # update the robot: cross-compile, copy, validate robot.json, restart (no password)
+make host-status        # the three units
+make host-logs          # follow the robot's journal
+make swim-today HOST=nano1 W=12:00-14:00   # watch, sample-now and swim-today all take HOST=
 ```
 
-Either variable can be overridden for one run: `make deploy GORAI_POOL_HOST=pi@poolpi`.
-`make build-arm64` still builds linux/arm64 regardless of `GORAI_POOL_CPU`.
+`make install-services` cross-compiles the robot and copies it, `robot.json`, `.envrc`
+and `scripts/install-services.sh` to a private temp directory on the host. It runs the
+script there under sudo and deletes the directory afterwards. The script:
 
-Run NATS (with `-js`) and VictoriaMetrics on the same board, or anywhere on the LAN
-and set `NATS_URL` / `VM_URL`. Both have official arm64 builds; keep their data
-directories on NVMe or eMMC rather than the SD card.
+- installs the checksum-verified NATS and VictoriaMetrics release binaries;
+- installs the robot under `/opt/gorai-pool`, owned by your ssh user. A sudoers drop-in
+  lets that user start, stop and restart `gorai-pool` without a password, and it is
+  added to `systemd-journal`. That is what lets `make deploy` work without a password;
+- stops and removes any `make stack-up` containers (compose project `gorai-pool`), so
+  only one robot ever drives the pump. The robot gets 3 minutes to finish a sample;
+- chowns the existing data in `DATA_DIR` to `gorai`. Point `GORAI_POOL_DATA_DIR` at the
+  compose stack's `POOL_DATA_DIR` to keep its JetStream state (filtration time, swim
+  overrides) and metrics;
+- seeds the robot's Pentair session from `~/.config/pentair/tokens.json` if it has none.
 
-To install both on the deploy host as systemd services (official release binaries,
-checksum-verified, same versions as `compose.yaml`):
+It is safe to re-run: it restarts only what changed. Its settings are listed at the top.
+`INSTALL_ENV="VM_RETENTION=5y"` passes extra ones. It can also be run on the host
+itself: `sudo ROBOT_BIN=... ROBOT_CONFIG=... ROBOT_ENV=... ./install-services.sh`.
+These native services need no Docker, so they work on an overlayfs-root board without
+`make docker-fix` ([docs/docker-storage.md](docs/docker-storage.md)).
 
-```bash
-make install-services                                         # ssh + sudo on GORAI_POOL_HOST
-make install-services INSTALL_ENV="DATA_DIR=/mnt/nvme/gorai-pool VM_RETENTION=5y"
-```
-
-These native services don't use Docker, so they also work on an overlayfs-root board
-without `make docker-fix` ([docs/docker-storage.md](docs/docker-storage.md)).
-
-`scripts/install-services.sh` can also be copied over and run there with `sudo`. It is
-safe to re-run (it only restarts what changed) and lists its settings at the top. Data
-goes in `/var/lib/gorai-pool/{nats,vm}` by default; the robot's `robot.json` defaults
-(`localhost:4222`, `localhost:8428`) then work as is.
+`make build-cross` (or `make build-arm64`) only builds `bin/gorai-pool-linux-$GORAI_POOL_CPU`,
+to run the robot by hand elsewhere: `./gorai-pool-linux-arm64 run robot.json` with
+`NATS_URL` / `VM_URL` pointing at a NATS (with `-js`) and a VictoriaMetrics.
 
 ## Development
 

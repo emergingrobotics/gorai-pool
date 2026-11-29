@@ -29,7 +29,10 @@ export POOL_GID=1000
 # Robot behaviour (time zone, pool target, filtration hours, sampling) is set
 # in robot.json, not here.
 
-# `make deploy`: cross-compile and copy the robot (binary + robot.json) to
-# ~/gorai-pool/ on this host over ssh/scp. CPU is the host's: amd64 or arm64.
+# The host that runs the robot under systemd: `make install-services` once (sudo
+# there), then `make deploy` to update it. CPU is the host's: amd64 or arm64.
 export GORAI_POOL_HOST=nano1
 export GORAI_POOL_CPU=arm64
+# Where the host keeps NATS, VictoriaMetrics and the Pentair session (`make install-services`).
+# Put it on the real data partition, not an SD card or overlayfs root.
+export GORAI_POOL_DATA_DIR=/data/gorai-pool
