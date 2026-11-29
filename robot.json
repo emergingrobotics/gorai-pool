@@ -69,7 +69,7 @@
         "min_filter_hours": 1,
         "swim_windows": ["12:00-19:00"],
         "no_swim_windows": ["21:00-09:00"],
-        "heat_program": "Afternoon20",
+        "heat_program": "TemperatureUp",
         "restart_margin_f": 1,
         "min_flow_time": "30s",
         "max_reading_age": "10m",

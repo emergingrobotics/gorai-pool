@@ -206,7 +206,7 @@ lists (a range may cross midnight; the two kinds must not overlap):
 
 | Window | `robot.json` | What the thermostat does |
 |---|---|---|
-| Swimming | `swim_windows` (`12:00-19:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`Afternoon20`, 30 gpm). The PTT stop above ends the run. A run it started is stopped when the window ends. |
+| Swimming | `swim_windows` (`12:00-19:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`TemperatureUp`, a manual program, so it runs until stopped). The PTT stop above ends the run. A run it started is stopped when the window ends. |
 | Never swimming | `no_swim_windows` (`21:00-09:00`) | Never starts the pump. Stops any running program (Pentair schedules included), whatever the temperature, once the day's filtration is met. |
 | Neither | | Only the PTT stop. |
 
