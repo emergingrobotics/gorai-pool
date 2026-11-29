@@ -20,6 +20,8 @@ envrc = $(shell sed -nE 's/^(export )?$(1)=//p' .envrc 2>/dev/null | tail -1 | t
 GORAI_POOL_HOST ?= $(call envrc,GORAI_POOL_HOST)
 GORAI_POOL_CPU  ?= $(or $(call envrc,GORAI_POOL_CPU),arm64)
 DEPLOY_DIR      ?= gorai-pool
+# Extra settings for install-services, e.g. INSTALL_ENV="DATA_DIR=/mnt/nvme/gorai-pool"
+INSTALL_ENV     ?=
 CROSS_BINARY    := $(BINARY)-linux-$(GORAI_POOL_CPU)
 
 # .envrc (direnv style, `export KEY=value`) feeds both the robot's environment
@@ -28,7 +30,7 @@ COMPOSE := docker compose --env-file .envrc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now watch nats-up nats-down vm-up vm-down vm-logs deploy clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now watch nats-up nats-down vm-up vm-down vm-logs deploy install-services clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -102,6 +104,11 @@ deploy: build-cross ## Copy the binary and robot.json to GORAI_POOL_HOST:~/gorai
 	ssh $(GORAI_POOL_HOST) 'mkdir -p ~/$(DEPLOY_DIR)'
 	scp $(CROSS_BINARY) $(GORAI_POOL_HOST):~/$(DEPLOY_DIR)/gorai-pool
 	scp $(ROBOT_CONFIG) $(GORAI_POOL_HOST):~/$(DEPLOY_DIR)/robot.json
+
+install-services: ## Install NATS + VictoriaMetrics as systemd services on GORAI_POOL_HOST (sudo there)
+	@test -n "$(GORAI_POOL_HOST)" || { echo "set GORAI_POOL_HOST in .envrc (or make install-services GORAI_POOL_HOST=nano1)"; exit 1; }
+	scp scripts/install-services.sh $(GORAI_POOL_HOST):/tmp/gorai-pool-install-services.sh
+	ssh -t $(GORAI_POOL_HOST) 'sudo $(INSTALL_ENV) bash /tmp/gorai-pool-install-services.sh; rc=$$?; rm -f /tmp/gorai-pool-install-services.sh; exit $$rc'
 
 clean: ## Remove build output
 	rm -rf bin/

@@ -327,6 +327,19 @@ Run NATS (with `-js`) and VictoriaMetrics on the same board, or anywhere on the 
 and set `NATS_URL` / `VM_URL`. Both have official arm64 builds; keep their data
 directories on NVMe or eMMC rather than the SD card.
 
+To install both on the deploy host as systemd services (official release binaries,
+checksum-verified, same versions as `compose.yaml`):
+
+```bash
+make install-services                                         # ssh + sudo on GORAI_POOL_HOST
+make install-services INSTALL_ENV="DATA_DIR=/mnt/nvme/gorai-pool VM_RETENTION=5y"
+```
+
+`scripts/install-services.sh` can also be copied over and run there with `sudo`. It is
+safe to re-run (it only restarts what changed) and lists its settings at the top. Data
+goes in `/var/lib/gorai-pool/{nats,vm}` by default; the robot's `robot.json` defaults
+(`localhost:4222`, `localhost:8428`) then work as is.
+
 ## Development
 
 ```bash
