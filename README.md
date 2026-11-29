@@ -316,12 +316,23 @@ The recorder writes its own health on every flush:
 Buffering is in memory: a VictoriaMetrics outage is ridden out up to `max_buffer`
 samples, but a robot restart during an outage loses what was pending.
 
-## Deploying to a Raspberry Pi / Orange Pi
+## Deploying to another host (Jetson Nano, Raspberry Pi, a Linux PC)
+
+Set the target in `.envrc`:
 
 ```bash
-make deploy DEPLOY_HOST=pi@poolpi        # cross-compiles linux/arm64, copies binary + robot.json
-ssh pi@poolpi 'cd ~/gorai-pool && ./gorai-pool run robot.json'
+export GORAI_POOL_HOST=nano1     # ssh host or user@host
+export GORAI_POOL_CPU=arm64      # amd64 or arm64
 ```
+
+```bash
+make build-cross                 # bin/gorai-pool-linux-$GORAI_POOL_CPU (static, CGO off)
+make deploy                      # build-cross, then scp binary + robot.json to ~/gorai-pool/
+ssh nano1 'cd ~/gorai-pool && ./gorai-pool run robot.json'
+```
+
+Either variable can be overridden for one run: `make deploy GORAI_POOL_HOST=pi@poolpi`.
+`make build-arm64` still builds linux/arm64 regardless of `GORAI_POOL_CPU`.
 
 Run NATS (with `-js`) and VictoriaMetrics on the same board, or anywhere on the LAN
 and set `NATS_URL` / `VM_URL`. Both have official arm64 builds; keep their data

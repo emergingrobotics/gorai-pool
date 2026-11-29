@@ -39,3 +39,8 @@ export SAMPLER_DRY_RUN=false
 export POOL_PTT_F=88
 export POOL_MIN_FILTER_HOURS=6
 export THERMOSTAT_DRY_RUN=true
+
+# `make deploy`: cross-compile and copy the robot (binary + robot.json) to
+# ~/gorai-pool/ on this host over ssh/scp. CPU is the host's: amd64 or arm64.
+export GORAI_POOL_HOST=nano1
+export GORAI_POOL_CPU=arm64

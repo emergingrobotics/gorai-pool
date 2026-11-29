@@ -13,7 +13,14 @@ VM_IMAGE     ?= victoriametrics/victoria-metrics:v1.110.0
 VM_DATA      ?= $(CURDIR)/data/vm
 VM_RETENTION ?= 2y
 
-DEPLOY_HOST  ?=
+# Deploy target, from .envrc unless set on the command line or in the environment:
+#   GORAI_POOL_HOST  ssh host (or user@host) to copy the robot to
+#   GORAI_POOL_CPU   that host's CPU: amd64 or arm64
+envrc = $(shell sed -nE 's/^(export )?$(1)=//p' .envrc 2>/dev/null | tail -1 | tr -d "\"'")
+GORAI_POOL_HOST ?= $(call envrc,GORAI_POOL_HOST)
+GORAI_POOL_CPU  ?= $(or $(call envrc,GORAI_POOL_CPU),arm64)
+DEPLOY_DIR      ?= gorai-pool
+CROSS_BINARY    := $(BINARY)-linux-$(GORAI_POOL_CPU)
 
 # .envrc (direnv style, `export KEY=value`) feeds both the robot's environment
 # (env_file in compose.yaml) and compose's own ${...} substitutions.
@@ -21,7 +28,7 @@ COMPOSE := docker compose --env-file .envrc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now watch nats-up nats-down vm-up vm-down vm-logs deploy clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now watch nats-up nats-down vm-up vm-down vm-logs deploy clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -29,8 +36,12 @@ help: ## Show this help
 build: ## Build bin/gorai-pool for this host
 	CGO_ENABLED=0 GOOS=$(GOOS) GOARCH=$(GOARCH) go build -o $(BINARY) .
 
-build-arm64: ## Cross-compile for a Raspberry Pi / Orange Pi (linux/arm64)
-	CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o $(BINARY)-linux-arm64 .
+build-cross: ## Cross-compile for the deploy host (linux/GORAI_POOL_CPU)
+	@case "$(GORAI_POOL_CPU)" in amd64|arm64) ;; *) echo "GORAI_POOL_CPU must be amd64 or arm64, not '$(GORAI_POOL_CPU)'"; exit 1;; esac
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GORAI_POOL_CPU) go build -o $(CROSS_BINARY) .
+
+build-arm64: ## Cross-compile for linux/arm64 (Raspberry Pi, Jetson Nano, ...)
+	$(MAKE) build-cross GORAI_POOL_CPU=arm64
 
 run: build ## Run the robot on this host against NATS_URL (reads .envrc if present)
 	@[ -f .envrc ] && . ./.envrc; NATS_URL=$${NATS_URL:-$(NATS_URL)} ./$(BINARY) run $(ROBOT_CONFIG)
@@ -86,11 +97,11 @@ vm-down: ## Stop the VictoriaMetrics container (data stays in data/vm)
 vm-logs: ## Follow VictoriaMetrics logs
 	docker logs -f $(VM_CONTAINER)
 
-deploy: build-arm64 ## Copy the arm64 binary and robot.json to DEPLOY_HOST (user@host)
-	@test -n "$(DEPLOY_HOST)" || { echo "set DEPLOY_HOST, e.g. make deploy DEPLOY_HOST=pi@poolpi"; exit 1; }
-	ssh $(DEPLOY_HOST) 'mkdir -p ~/gorai-pool'
-	scp $(BINARY)-linux-arm64 $(DEPLOY_HOST):~/gorai-pool/gorai-pool
-	scp $(ROBOT_CONFIG) $(DEPLOY_HOST):~/gorai-pool/robot.json
+deploy: build-cross ## Copy the binary and robot.json to GORAI_POOL_HOST:~/gorai-pool/
+	@test -n "$(GORAI_POOL_HOST)" || { echo "set GORAI_POOL_HOST in .envrc (or make deploy GORAI_POOL_HOST=nano1)"; exit 1; }
+	ssh $(GORAI_POOL_HOST) 'mkdir -p ~/$(DEPLOY_DIR)'
+	scp $(CROSS_BINARY) $(GORAI_POOL_HOST):~/$(DEPLOY_DIR)/gorai-pool
+	scp $(ROBOT_CONFIG) $(GORAI_POOL_HOST):~/$(DEPLOY_DIR)/robot.json
 
 clean: ## Remove build output
 	rm -rf bin/
