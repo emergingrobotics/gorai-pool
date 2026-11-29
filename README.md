@@ -38,6 +38,11 @@ make sample-now           # run a pool sample now and watch it
 make stack-down           # stop (data stays in ./data)
 ```
 
+On a board whose root filesystem is an overlayfs (FriendlyELEC NanoPi images, Raspberry
+Pi OS with the overlay turned on), Docker can pull images but can't start containers.
+The Docker targets check for this and stop; `make docker-fix` moves Docker's storage
+onto a real filesystem. See [docs/docker-storage.md](docs/docker-storage.md).
+
 ### Runbook
 
 1. **Start:** `make stack-up`. Rebuilds the robot from this checkout, so run it again after
@@ -353,6 +358,9 @@ checksum-verified, same versions as `compose.yaml`):
 make install-services                                         # ssh + sudo on GORAI_POOL_HOST
 make install-services INSTALL_ENV="DATA_DIR=/mnt/nvme/gorai-pool VM_RETENTION=5y"
 ```
+
+These native services don't use Docker, so they also work on an overlayfs-root board
+without `make docker-fix` ([docs/docker-storage.md](docs/docker-storage.md)).
 
 `scripts/install-services.sh` can also be copied over and run there with `sudo`. It is
 safe to re-run (it only restarts what changed) and lists its settings at the top. Data

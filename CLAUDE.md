@@ -15,6 +15,9 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
   code and spec in step. Data sources are `Provider`s (`provider.go`); only `none` exists so far.
 - `docs/heating.md` — pool volume, heat-output PromQL, time-to-target method. Update the observed
   figures there when new heating data changes them.
+- `docs/docker-storage.md` + `scripts/docker-storage.sh` — Docker on an overlayfs root
+  (FriendlyELEC etc.): `check` is the preflight of the Docker make targets, `fix` moves
+  containerd/dockerd storage onto the real partition. Keep script and doc in step.
 - `internal/tick/` — wall-clock-aligned ticking shared by clock and weather.
 - `internal/natstest/` — in-process NATS server and collectors for tests.
 - `services/sampler/` — `sampler/pool`: hourly sample. Controls real equipment (pump program, heat

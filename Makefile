@@ -28,9 +28,13 @@ CROSS_BINARY    := $(BINARY)-linux-$(GORAI_POOL_CPU)
 # (env_file in compose.yaml) and compose's own ${...} substitutions.
 COMPOSE := docker compose --env-file .envrc
 
+# Docker cannot run containers when its storage sits on an overlayfs root
+# (FriendlyELEC images and others; docs/docker-storage.md). Fail early with the fix.
+DOCKER_PREFLIGHT = @scripts/docker-storage.sh check --quiet || { scripts/docker-storage.sh check; exit 1; }
+
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now watch nats-up nats-down vm-up vm-down vm-logs deploy install-services clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now watch nats-up nats-down vm-up vm-down vm-logs deploy install-services docker-check docker-fix clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -61,6 +65,7 @@ check: ## gofmt check, go vet, tests with -race
 
 stack-up: ## Build and start NATS + VictoriaMetrics + robot in Docker (needs .envrc)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
+	$(DOCKER_PREFLIGHT)
 	@d=$$(sed -nE 's/^(export )?POOL_DATA_DIR=//p' .envrc | grep . || echo ./data); mkdir -p $$d/nats $$d/vm
 	$(COMPOSE) up -d --build
 
@@ -81,6 +86,7 @@ stack-status: ## Show containers and what is being recorded
 	@python3 scripts/stack_status.py http://localhost:$$(sed -nE 's/^(export )?VM_PORT=//p' .envrc 2>/dev/null | grep . || echo 8428)
 
 nats-up: ## Start the external NATS bus (JetStream) in Docker on :4222, monitor :8222
+	$(DOCKER_PREFLIGHT)
 	mkdir -p $(NATS_DATA)
 	docker run -d --rm --name $(NATS_CONTAINER) -p 4222:4222 -p 8222:8222 -v $(NATS_DATA):/data \
 		$(NATS_IMAGE) -js -sd /data -m 8222
@@ -89,6 +95,7 @@ nats-down: ## Stop the NATS container (JetStream data stays in data/nats)
 	docker stop $(NATS_CONTAINER)
 
 vm-up: ## Start VictoriaMetrics in Docker on :8428 (vmui at http://localhost:8428/vmui)
+	$(DOCKER_PREFLIGHT)
 	mkdir -p $(VM_DATA)
 	docker run -d --rm --name $(VM_CONTAINER) -p 8428:8428 -v $(VM_DATA):/storage \
 		$(VM_IMAGE) -storageDataPath=/storage -retentionPeriod=$(VM_RETENTION)
@@ -109,6 +116,12 @@ install-services: ## Install NATS + VictoriaMetrics as systemd services on GORAI
 	@test -n "$(GORAI_POOL_HOST)" || { echo "set GORAI_POOL_HOST in .envrc (or make install-services GORAI_POOL_HOST=nano1)"; exit 1; }
 	scp scripts/install-services.sh $(GORAI_POOL_HOST):/tmp/gorai-pool-install-services.sh
 	ssh -t $(GORAI_POOL_HOST) 'sudo $(INSTALL_ENV) bash /tmp/gorai-pool-install-services.sh; rc=$$?; rm -f /tmp/gorai-pool-install-services.sh; exit $$rc'
+
+docker-check: ## Check that Docker can run containers on this host's storage (overlayfs root)
+	@scripts/docker-storage.sh check
+
+docker-fix: ## Move Docker's storage off an overlayfs root on this host (sudo; stops Docker)
+	sudo scripts/docker-storage.sh fix
 
 clean: ## Remove build output
 	rm -rf bin/
