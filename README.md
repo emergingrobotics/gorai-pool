@@ -211,7 +211,7 @@ lists (a range may cross midnight; the two kinds must not overlap):
 
 | Window | `robot.json` | What the thermostat does |
 |---|---|---|
-| Swimming | `swim_windows` (`12:00-19:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`TemperatureUp`, a manual program, so it runs until stopped). The PTT stop above ends the run. A run it started is stopped when the window ends. |
+| Swimming | `swim_windows` (`12:00-17:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`TemperatureUp`, a manual program, so it runs until stopped). The PTT stop above ends the run. A run it started is stopped when the window ends. |
 | Never swimming | `no_swim_windows` (`21:00-09:00`) | Never starts the pump. Stops any running program (Pentair schedules included), whatever the temperature, once the day's filtration is met. |
 | Neither | | Only the PTT stop. |
 
@@ -221,12 +221,30 @@ lists (a range may cross midnight; the two kinds must not overlap):
 - The sampler's `Gorai` program and a sample in progress are always left alone.
 - After a start it waits `start_cooldown` (10m) before starting again.
 
+**Today only.** Change the swimming windows for the rest of today's local date; at
+midnight it goes back to `swim_windows`. The override is kept in the thermostat's KV
+bucket (`swim.<date>`), so a restart keeps it. Windows must end the same day and stay
+clear of `no_swim_windows`. Shortening the window while a heating run it started is on
+stops that run (`swim_window_ended`), once filtration is met.
+
+```bash
+make swim-today W=12:00-14:00              # today: swim noon to 2pm
+make swim-today W=10:00-11:00,15:00-17:00  # two windows today
+make swim-today W=none                     # no swimming (no heating) today
+make swim-today W=clear                    # back to swim_windows today
+make swim-today                            # show today's windows
+```
+
+(These send `{"command":"set_swim_today","windows":["12:00-14:00"]}` and
+`{"command":"clear_swim_today"}` on `gorai.pool.thermostat.command`.)
+
 State is published every minute on `gorai.pool.thermostat.data` and recorded as
 `thermostat_*` (`ptt_f`, `pool_temp_c`, `at_target`, `filter_s`, `filter_met`,
 `pump_running`, `in_swim_window`, `in_no_swim_window`, `heating_run`). Events on
 `gorai.pool.thermostat.event`: `heat_started`, `start_failed`, the reason for a stop
 (`ptt_reached`, `no_swim_window`, `swim_window_ended`) followed by `pump_stopped` or
-`stop_failed`, `stop_deferred` (with the stop it held back in `deferred`), `ptt_changed`.
+`stop_failed`, `stop_deferred` (with the stop it held back in `deferred`), `ptt_changed`,
+`swim_windows_changed`. `get_state` also returns `swim_windows` (today's) and `swim_override`.
 `pool-watch` shows a `TH` line when its state changes.
 
 Change PTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; edit `ptt_f` in `robot.json` to keep it):

@@ -34,7 +34,7 @@ DOCKER_PREFLIGHT = @scripts/docker-storage.sh check --quiet || { scripts/docker-
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now watch nats-up nats-down vm-up vm-down vm-logs deploy install-services docker-check docker-fix clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services docker-check docker-fix clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -80,6 +80,9 @@ watch: ## Live view of the running stack's bus (pump, heat pump, samples, proble
 
 sample-now: ## Run a pool sample now on the running stack and watch it
 	@GOWORK=off go run ./cmd/sample-now -nats nats://localhost:$$(sed -nE 's/^(export )?NATS_PORT=//p' .envrc 2>/dev/null | grep . || echo 4222)
+
+swim-today: ## Swim window for today only: make swim-today W=12:00-14:00 (W=none, W=clear; no W shows it)
+	@GOWORK=off go run ./cmd/swim-today -nats nats://localhost:$$(sed -nE 's/^(export )?NATS_PORT=//p' .envrc 2>/dev/null | grep . || echo 4222) $(W)
 
 stack-status: ## Show containers and what is being recorded
 	@$(COMPOSE) ps --format '  {{.Service}}: {{.State}} ({{.Status}})'

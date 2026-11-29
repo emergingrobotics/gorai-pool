@@ -42,7 +42,10 @@
 // gorai.<robot_id>.<name>.event. Commands on gorai.<robot_id>.<name>.command
 // (request/reply JSON): {"command":"get_state"} and
 // {"command":"set_ptt","f":88} (lasts until restart; set ptt_f in the config
-// to keep it).
+// to keep it), {"command":"set_swim_today","windows":["12:00-14:00"]} (replaces
+// swim_windows for the rest of today's local date, [] for no swimming today;
+// saved in KV so a restart keeps it, and tomorrow is back to swim_windows) and
+// {"command":"clear_swim_today"}.
 package thermostat
 
 import (
@@ -101,6 +104,8 @@ type Thermostat struct {
 	starting      bool
 	lastStart     time.Time
 	ownRun        bool // the current run was started by the thermostat to heat
+	swimDay       string   // local date swimToday applies to ("" = no override)
+	swimToday     []window // that day's swimming windows, in place of cfg.swim
 
 	kv     jetstream.KeyValue // nil when JetStream is unavailable
 	subs   []*nats.Subscription
@@ -171,6 +176,7 @@ func (t *Thermostat) Start(ctx context.Context) error {
 	t.day = t.dayOf(t.now())
 	t.mu.Unlock()
 	t.loadFilter(ctx)
+	t.loadSwim(ctx)
 
 	handlers := []struct {
 		subject string
@@ -193,8 +199,11 @@ func (t *Thermostat) Start(ctx context.Context) error {
 		t.subs = append(t.subs, sub)
 		t.mu.Unlock()
 	}
+	t.mu.Lock()
+	today := fmt.Sprint(t.swimLocked(t.now()))
+	t.mu.Unlock()
 	t.logger.Info("thermostat started", "ptt_f", t.cfg.pttF, "min_filter_hours", t.cfg.minFilter.Hours(),
-		"swim_windows", fmt.Sprint(t.cfg.swim), "no_swim_windows", fmt.Sprint(t.cfg.noSwim),
+		"swim_windows", fmt.Sprint(t.cfg.swim), "swim_windows_today", today, "no_swim_windows", fmt.Sprint(t.cfg.noSwim),
 		"heat_program", t.cfg.heatProgram, "restart_margin_f", t.cfg.restartMarginF)
 	return nil
 }
@@ -291,12 +300,48 @@ func (t *Thermostat) windowLocked(now time.Time) string {
 	lt := now.In(t.cfg.location)
 	m := lt.Hour()*60 + lt.Minute()
 	switch {
-	case inAny(t.cfg.swim, m):
+	case inAny(t.swimLocked(now), m):
 		return "swim"
 	case inAny(t.cfg.noSwim, m):
 		return "no_swim"
 	}
 	return ""
+}
+
+// swimLocked returns the swimming windows for now's local date: today's
+// override if one is set, otherwise swim_windows. Caller holds mu.
+func (t *Thermostat) swimLocked(now time.Time) []window {
+	if t.swimDay != "" && t.swimDay == t.dayOf(now) {
+		return t.swimToday
+	}
+	return t.cfg.swim
+}
+
+// checkSwimToday validates a one-day override: windows within the day (none
+// crossing midnight), clear of no_swim_windows, and a heat program to run.
+func (t *Thermostat) checkSwimToday(ws []window) error {
+	for _, w := range ws {
+		if w.end < w.start {
+			return fmt.Errorf("%s crosses midnight; a one-day window must end the same day", w)
+		}
+		for m := w.start; m < w.end; m++ {
+			if inAny(t.cfg.noSwim, m) {
+				return fmt.Errorf("%s overlaps no_swim_windows %v at %02d:%02d", w, t.cfg.noSwim, m/60, m%60)
+			}
+		}
+	}
+	if len(ws) > 0 && t.cfg.heatProgram == "" {
+		return fmt.Errorf("heat_program is not configured, so there is nothing to heat with")
+	}
+	return nil
+}
+
+func windowStrings(ws []window) []string {
+	out := make([]string, 0, len(ws))
+	for _, w := range ws {
+		out = append(out, w.String())
+	}
+	return out
 }
 
 // reachedThisRunLocked: the latest pool reading is pool water from the
@@ -463,6 +508,8 @@ func (t *Thermostat) stateLocked() map[string]any {
 		"in_no_swim_window":   false,
 		"heating_run":         t.ownRun,
 		"start_at_or_below_f": t.pttF - t.cfg.restartMarginF,
+		"swim_windows":        windowStrings(t.swimLocked(now)),
+		"swim_override":       t.swimDay != "" && t.swimDay == t.dayOf(now),
 	}
 	switch t.windowLocked(now) {
 	case "swim":
@@ -491,6 +538,7 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 	var cmd struct {
 		Command string   `json:"command"`
 		F       *float64 `json:"f"`
+		Windows any      `json:"windows"`
 	}
 	reply := map[string]any{"status": "ok"}
 	if err := json.Unmarshal(m.Data, &cmd); err != nil {
@@ -516,13 +564,102 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 				t.logger.Info("PTT changed", "from_f", old, "to_f", *cmd.F)
 				reply["ptt_f"] = *cmd.F
 			}
+		case "set_swim_today", "clear_swim_today":
+			reply = t.setSwimToday(cmd.Command == "set_swim_today", cmd.Windows)
 		default:
-			reply = map[string]any{"status": "error", "error": fmt.Sprintf("unknown command %q (have: get_state, set_ptt)", cmd.Command)}
+			reply = map[string]any{"status": "error", "error": fmt.Sprintf(
+				"unknown command %q (have: get_state, set_ptt, set_swim_today, clear_swim_today)", cmd.Command)}
 		}
 	}
 	if m.Reply != "" {
 		b, _ := json.Marshal(reply)
 		_ = m.Respond(b)
+	}
+}
+
+// setSwimToday sets (or, with set false, clears) today's swimming windows.
+func (t *Thermostat) setSwimToday(set bool, raw any) map[string]any {
+	var ws []window
+	if set {
+		if raw == nil {
+			return map[string]any{"status": "error", "error": `set_swim_today needs "windows": ["HH:MM-HH:MM", ...] ([] for no swimming today)`}
+		}
+		var err error
+		if ws, err = parseWindows(raw); err != nil {
+			return map[string]any{"status": "error", "error": "windows: " + err.Error()}
+		}
+		if err := t.checkSwimToday(ws); err != nil {
+			return map[string]any{"status": "error", "error": err.Error()}
+		}
+	}
+	t.mu.Lock()
+	now := t.now()
+	day := t.dayOf(now)
+	from := windowStrings(t.swimLocked(now))
+	if set {
+		t.swimDay, t.swimToday = day, ws
+	} else {
+		t.swimDay, t.swimToday = "", nil
+	}
+	to := windowStrings(t.swimLocked(now))
+	t.event("swim_windows_changed", map[string]any{"date": day, "from": from, "to": to, "override": set})
+	t.evaluateLocked()
+	t.mu.Unlock()
+	t.saveSwim(day, set, ws)
+	t.logger.Info("swimming windows for today", "date", day, "from", from, "to", to, "override", set)
+	return map[string]any{"status": "ok", "date": day, "swim_windows": to, "swim_override": set}
+}
+
+func (t *Thermostat) loadSwim(ctx context.Context) {
+	if t.kv == nil {
+		return
+	}
+	t.mu.Lock()
+	day := t.dayOf(t.now())
+	t.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	entry, err := t.kv.Get(ctx, "swim."+day)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return
+	}
+	if err != nil {
+		t.logger.Warn("read today's swimming windows", "error", err)
+		return
+	}
+	var raw []any
+	if err := json.Unmarshal(entry.Value(), &raw); err != nil {
+		return
+	}
+	ws, err := parseWindows(raw)
+	if err == nil {
+		err = t.checkSwimToday(ws)
+	}
+	if err != nil {
+		t.logger.Warn("ignoring saved swimming windows for today", "date", day, "error", err)
+		return
+	}
+	t.mu.Lock()
+	t.swimDay, t.swimToday = day, ws
+	t.mu.Unlock()
+}
+
+// saveSwim stores (or deletes) a day's override so a restart keeps it.
+func (t *Thermostat) saveSwim(day string, set bool, ws []window) {
+	if t.kv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var err error
+	if set {
+		b, _ := json.Marshal(windowStrings(ws))
+		_, err = t.kv.Put(ctx, "swim."+day, b)
+	} else {
+		err = t.kv.Delete(ctx, "swim."+day)
+	}
+	if err != nil {
+		t.logger.Warn("save today's swimming windows", "error", err)
 	}
 }
 

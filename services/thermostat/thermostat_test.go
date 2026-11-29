@@ -496,3 +496,106 @@ func TestWindowConfig(t *testing.T) {
 		t.Errorf("restart_margin_f default = %v, want 1", c.restartMarginF)
 	}
 }
+
+func (h *harness) req(cmd string) map[string]any {
+	h.t.Helper()
+	msg, err := h.nc.Request("gorai.pool.thermostat.command", []byte(cmd), 2*time.Second)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var v map[string]any
+	_ = json.Unmarshal(msg.Data, &v)
+	return v
+}
+
+// farFrom is a same-day window that does not contain now (local time).
+func farFrom(now time.Time) string {
+	loc, _ := time.LoadLocation("America/Regina")
+	if now.In(loc).Hour() < 12 {
+		return "22:00-23:00"
+	}
+	return "01:00-02:00"
+}
+
+func TestSwimTodayOverride(t *testing.T) {
+	h := newHarness(t, swimConf())
+	for _, bad := range []string{
+		`{"command":"set_swim_today"}`,
+		`{"command":"set_swim_today","windows":["noon"]}`,
+		`{"command":"set_swim_today","windows":["23:00-01:00"]}`, // crosses midnight
+	} {
+		if r := h.req(bad); r["status"] != "error" {
+			t.Errorf("%s = %v, want error", bad, r)
+		}
+	}
+	// Move today's window away from now: a cold pool is no longer heated.
+	if r := h.req(`{"command":"set_swim_today","windows":["` + farFrom(time.Now()) + `"]}`); r["status"] != "ok" || r["swim_override"] != true {
+		t.Fatalf("set_swim_today = %v", r)
+	}
+	waitKinds(t, h.events, "swim_windows_changed")
+	h.pumpReading(-2*time.Minute, false, "")
+	h.sample(-time.Minute, 28.0)
+	h.settle()
+	if got := h.pump.commands(); len(got) != 0 {
+		t.Fatalf("pump commands = %v, want none outside today's window", got)
+	}
+	st := h.req(`{"command":"get_state"}`)["state"].(map[string]any)
+	if st["swim_override"] != true || st["in_swim_window"] != false {
+		t.Fatalf("state = %v", st)
+	}
+
+	// Tomorrow the configured windows apply again.
+	h.th.mu.Lock()
+	if got := h.th.swimLocked(time.Now().Add(24 * time.Hour)); len(got) != 1 || got[0] != h.th.cfg.swim[0] {
+		t.Errorf("tomorrow's windows = %v, want %v", got, h.th.cfg.swim)
+	}
+	h.th.mu.Unlock()
+
+	// clear_swim_today puts today back to swim_windows: now it heats.
+	if r := h.req(`{"command":"clear_swim_today"}`); r["status"] != "ok" || r["swim_override"] != false {
+		t.Fatalf("clear_swim_today = %v", r)
+	}
+	h.settle()
+	if got := h.pump.commands(); len(got) != 1 || got[0] != "start_program" {
+		t.Fatalf("pump commands = %v, want start_program after clearing", got)
+	}
+}
+
+func TestSwimTodayRejectsNoSwimOverlap(t *testing.T) {
+	h := newHarness(t, map[string]any{"swim_windows": "12:00-17:00", "no_swim_windows": "21:00-09:00", "heat_program": "A"})
+	if r := h.req(`{"command":"set_swim_today","windows":["08:00-10:00"]}`); r["status"] != "error" {
+		t.Fatalf("overlapping override = %v, want error", r)
+	}
+	if r := h.req(`{"command":"set_swim_today","windows":[]}`); r["status"] != "ok" {
+		t.Fatalf("no swimming today = %v", r)
+	}
+}
+
+func TestSwimTodaySurvivesRestart(t *testing.T) {
+	conf := swimConf()
+	h := newHarness(t, conf)
+	if r := h.req(`{"command":"set_swim_today","windows":["12:00-14:00"]}`); r["status"] != "ok" {
+		t.Fatalf("set_swim_today = %v", r)
+	}
+	_ = h.th.Close(context.Background())
+
+	c := map[string]any{"robot_id": "pool", "ptt_f": 88.0, "min_filter_hours": 0.0, "timezone": "America/Regina"}
+	for k, v := range conf {
+		c[k] = v
+	}
+	v, err := New(context.Background(), natstest.Deps{"nats": h.nc, "pool-pump": h.pump}, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th := v.(*Thermostat)
+	if err := th.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer th.Close(context.Background())
+	th.mu.Lock()
+	got := windowStrings(th.swimLocked(time.Now()))
+	th.mu.Unlock()
+	if len(got) != 1 || got[0] != "12:00-14:00" {
+		t.Fatalf("today's windows after restart = %v, want [12:00-14:00]", got)
+	}
+}
