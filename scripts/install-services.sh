@@ -293,6 +293,9 @@ EnvironmentFile=$ROBOT_ENV_FILE
 Environment=NATS_URL=nats://localhost:$NATS_PORT
 Environment=VM_URL=http://localhost:$VM_PORT
 Environment=PENTAIR_TOKEN_FILE=$DATA_DIR/pentair/tokens.json
+# nats-server has no readiness notification: "started" comes ~1s before it
+# accepts clients, and the robot exits if it cannot connect. Wait for JetStream.
+ExecStartPre=/bin/sh -c 'for i in \$\$(seq 60); do curl -fsS -o /dev/null "http://127.0.0.1:$NATS_MONITOR_PORT/healthz?js-enabled-only=true" 2>/dev/null && exit 0; sleep 1; done; echo "NATS not ready after 60s" >&2; exit 1'
 ExecStart=$ROBOT_DIR/gorai-pool run $ROBOT_DIR/robot.json
 # A stop mid-sample must leave time to stop the pump program and turn the heat
 # pump back on.
