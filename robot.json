@@ -61,6 +61,21 @@
       }
     },
     {
+      "name": "thermostat",
+      "type": "thermostat",
+      "model": "pool",
+      "attributes": {
+        "robot_id": "pool",
+        "ptt_f": "${POOL_PTT_F:-88}",
+        "min_filter_hours": "${POOL_MIN_FILTER_HOURS:-6}",
+        "min_flow_time": "30s",
+        "max_reading_age": "10m",
+        "stop_cooldown": "3m",
+        "timezone": "${POOL_TZ:-America/Los_Angeles}",
+        "dry_run": "${THERMOSTAT_DRY_RUN:-true}"
+      }
+    },
+    {
       "name": "recorder",
       "type": "recorder",
       "model": "victoriametrics",
@@ -84,6 +99,11 @@
               "mode": { "off": 0, "heat": 1, "cool": 2, "auto": 3 },
               "water_temp_status": { "unknown": -1, "valid": 0, "no_flow": 1 }
             }
+          },
+          {
+            "name": "thermostat",
+            "subject": "gorai.pool.thermostat.data",
+            "event_subject": "gorai.pool.thermostat.event"
           },
           {
             "name": "sample",

@@ -51,6 +51,7 @@ type watcher struct {
 	flagged   map[string]bool
 	lastPump  string
 	lastPumpT time.Time
+	lastTherm string
 }
 
 func main() {
@@ -93,6 +94,8 @@ func main() {
 			line("HP", heat(v))
 		case subj == "sampler.data":
 			line("SM", sample(v))
+		case subj == "thermostat.data":
+			w.thermostat(v)
 		case strings.HasSuffix(subj, ".event"):
 			event(strings.TrimSuffix(subj, ".event"), v)
 		}
@@ -217,9 +220,40 @@ func sample(v map[string]any) string {
 	return s
 }
 
+// thermostat prints the thermostat's state when something in it changes (it
+// publishes every minute).
+func (w *watcher) thermostat(v map[string]any) {
+	key := fmt.Sprintf("%v|%v|%v|%v|%v", v["ptt_f"], v["at_target"], v["filter_met"], v["pump_running"], v["dry_run"])
+	w.mu.Lock()
+	changed := key != w.lastTherm
+	w.lastTherm = key
+	w.mu.Unlock()
+	if !changed {
+		return
+	}
+	pool := "pool -"
+	if c, ok := v["pool_temp_c"].(float64); ok {
+		pool = "pool " + temp(c)
+		if v["at_target"] == true {
+			pool += paint("32", " (at target)")
+		}
+	}
+	filter := fmt.Sprintf("filtered %s/%s today", hours(v["filter_s"]), hours(v["min_filter_s"]))
+	s := fmt.Sprintf("thermostat PTT %v°F  %s  %s", trim(v["ptt_f"]), pool, filter)
+	if v["dry_run"] == true {
+		s += paint("33", "  DRY RUN")
+	}
+	line("TH", s)
+}
+
+func hours(v any) string {
+	s, _ := v.(float64)
+	return trim(s/3600) + "h"
+}
+
 var alarming = map[string]bool{
 	"source_down": true, "alarm": true, "sample_incomplete": true, "sample_skipped": true,
-	"heat_pump_restore_failed": true,
+	"heat_pump_restore_failed": true, "stop_failed": true,
 }
 
 // boring events are already visible in the data lines.
@@ -231,10 +265,17 @@ func event(src string, v map[string]any) {
 		return
 	}
 	var extra []string
-	for _, k := range []string{"reason", "mode", "program", "program_name", "from", "to", "raised", "alarm_bits", "heat_pump_was_on"} {
+	for _, k := range []string{"reason", "mode", "program", "program_name", "from", "to", "raised", "alarm_bits", "heat_pump_was_on",
+		"ptt_f", "from_f", "to_f", "error"} {
 		if x, ok := v[k]; ok {
 			extra = append(extra, fmt.Sprintf("%s=%v", k, x))
 		}
+	}
+	if c, ok := v["pool_temp_c"].(float64); ok {
+		extra = append(extra, "pool="+temp(c))
+	}
+	if fs, ok := v["filter_s"]; ok {
+		extra = append(extra, "filtered="+hours(fs)+"/"+hours(v["min_filter_s"]))
 	}
 	s := fmt.Sprintf("%s %s %s", src, kind, strings.Join(extra, " "))
 	switch {

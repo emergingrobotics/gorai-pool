@@ -36,6 +36,11 @@ import (
 	// Registers "sampler"/"pool".
 	_ "github.com/emergingrobotics/gorai-pool/services/sampler"
 
+	// Pool thermostat: stop the pump once the pool reaches its target (PTT), so
+	// pump run time controls heating energy while the heat pump's own target
+	// (HPTT) stays higher. Registers "thermostat"/"pool".
+	_ "github.com/emergingrobotics/gorai-pool/services/thermostat"
+
 	// NATS -> VictoriaMetrics recorder. Registers "recorder"/"victoriametrics".
 	_ "github.com/emergingrobotics/gorai-pool/services/recorder"
 )

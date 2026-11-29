@@ -10,6 +10,7 @@ into [VictoriaMetrics](https://victoriametrics.com/) for graphing and analysis.
 | [`gorai-pentair`](https://github.com/emergingrobotics/gorai-pentair) `sensor/pentair-pump` | Pentair IntelliFlo 3 pump: power, speed, flow, running program, alarms. WebSocket push plus a 60s poll. |
 | [`gorai-aquatemp`](https://github.com/emergingrobotics/gorai-aquatemp) `sensor/aquatemp` | Aqua Temp heat pump: water/air/coil temperatures, compressor, operating state, faults. Polled every 2m. |
 | `services/clock` `clock/tick` | Time tick on `gorai.pool.clock.data`, on the minute, in UTC and local time. |
+| `services/thermostat` `thermostat/pool` | Pool thermostat: stops the pump once the pool reaches its target (PTT), after the day's minimum filtration. See [Pool thermostat](#pool-thermostat). |
 | `services/sampler` `sampler/pool` | Hourly pool sample: briefly runs the `Gorai` pump program (heat pump off) so the heat pump reads real water temperature. See [Hourly pool sample](#hourly-pool-sample). |
 | `services/recorder` `recorder/victoriametrics` | Subscribes to the pump, heat pump and sampler subjects and writes them to VictoriaMetrics. |
 | `services/weather` `weather/conditions` | Weather conditions tick, specified in [docs/weather.md](docs/weather.md). Built but **not in `robot.json`** until a data source is chosen. |
@@ -176,6 +177,51 @@ make sample-now                    # run a sample now and watch it
 `SAMPLER_DRY_RUN=true` in `.envrc` to log what a sample would do without touching
 anything.
 
+## Pool thermostat
+
+Two targets:
+
+- **HPTT**, the heat pump's own target, set high (in the Aqua Temp app, e.g. 94°F).
+  The heat pump then heats hard whenever water flows.
+- **PTT**, the pool target (`POOL_PTT_F`, default 88°F). The `thermostat` service
+  stops the pump once the pool reaches it.
+
+The heat pump only heats while the pump runs, so pump run time is what spends the
+energy. The thermostat:
+
+1. Trusts a pool temperature only when the heat pump reports water flowing and valid
+   water temperatures, the reading is at most `max_reading_age` (10m) old, and water
+   has flowed for `min_flow_time` (30s), so it is pool water, not pipe water.
+2. When such a reading is at or above PTT while a program runs, sends the pump
+   `stop`. Pentair schedules start it again later; the check repeats each time.
+3. **Filtration first**: it does not stop a program until the pump has run
+   `POOL_MIN_FILTER_HOURS` (default 6) today, local time (`POOL_TZ`). Until then it
+   publishes `stop_deferred` and the heat pump keeps heating past PTT. Run time is
+   counted from the pump's readings and kept in NATS KV across restarts.
+4. Never touches the heat pump, and leaves the sampler's forced sample (and its
+   `Gorai` program) alone. After a stop it waits `stop_cooldown` (3m) before trying
+   again.
+
+The heat pump reads in 0.5°C steps, so 88°F (31.1°C) trips at the 31.5°C reading
+(88.7°F); set 87.8°F to stop at 31.0°C.
+
+It starts in **dry run** (`THERMOSTAT_DRY_RUN=true`): it publishes `stop_dry_run`
+where it would have stopped the pump. Set it to `false` in `.envrc` and
+`make stack-up` to let it act.
+
+State is published every minute on `gorai.pool.thermostat.data` and recorded as
+`thermostat_*` (`ptt_f`, `pool_temp_c`, `at_target`, `filter_s`, `filter_met`,
+`pump_running`, `dry_run`). Events on `gorai.pool.thermostat.event`: `ptt_reached`,
+`pump_stopped`, `stop_failed`, `stop_deferred`, `stop_dry_run`, `ptt_changed`.
+`pool-watch` shows a `TH` line when its state changes.
+
+Change PTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; set `POOL_PTT_F` to keep it):
+
+```bash
+nats req gorai.pool.thermostat.command '{"command":"set_ptt","f":86}'
+nats req gorai.pool.thermostat.command '{"command":"get_state"}'
+```
+
 ## Heating
 
 The pool is a ~9,800 gal kidney (24 × 17 ft, 4 ft deep): about 43 kWh per °C. The heat
@@ -299,6 +345,8 @@ endpoint, including the failed-write retry path. In the
 - Record pump programs and heat pump faults (arrays) as labelled series.
 - Durable buffering (JetStream) so restarts during a VictoriaMetrics outage lose nothing.
 - Move the recorder into its own repo once a second robot wants it.
+- Thermostat, part 2: start the heating program when the pool falls below PTT minus a
+  margin, within allowed hours (warm afternoons) and a daily run-time or kWh budget.
 - Heating ETA: measure losses from `sample_pool_temp_c` over several days
   ([docs/heating.md](docs/heating.md)), then publish a time-to-target and show it in
   `pool-watch`.
