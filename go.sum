@@ -11,8 +11,8 @@ github.com/emergingrobotics/gorai v0.2.4 h1:xi5MO06ti5C+e9L388MAzBhKbVYQcD9t5Wsw
 github.com/emergingrobotics/gorai v0.2.4/go.mod h1:ISwWpIxsaHdhEK6kOlJ9/Ejx0ZmjOOLq2DPOt5rz9YY=
 github.com/emergingrobotics/gorai-aquatemp v0.3.0 h1:5Z1qnoJ7KbcwRsgYtI2fS7Q/KggDb3zkOtGy3TpEQBM=
 github.com/emergingrobotics/gorai-aquatemp v0.3.0/go.mod h1:7xi3Pr/6WvJw9IBGxhxnZX1w/cCKjCYfa2qYz53J3XA=
-github.com/emergingrobotics/gorai-pentair v0.2.0 h1:Srua1kIELRylzo8/0d2NNmJ2DAsmaf380ZzB/evowCw=
-github.com/emergingrobotics/gorai-pentair v0.2.0/go.mod h1:KANcM0ZZ4S2ebCn4T6tYJD2Tg3wNw1ze98LkeeyFT8w=
+github.com/emergingrobotics/gorai-pentair v0.3.0 h1:GFB0YKpT4MGbwjCeV3zexgqQJuJ4TICIxBg8bAVryso=
+github.com/emergingrobotics/gorai-pentair v0.3.0/go.mod h1:KANcM0ZZ4S2ebCn4T6tYJD2Tg3wNw1ze98LkeeyFT8w=
 github.com/go-chi/chi/v5 v5.1.0 h1:acVI1TYaD+hhedDJ3r54HyA6sExp3HfXq7QWEEY/xMw=
 github.com/go-chi/chi/v5 v5.1.0/go.mod h1:DslCQbL2OYiznFReuXYUmQ2hGd1aDpCnlMNITLSKoi8=
 github.com/google/go-tpm v0.9.8 h1:slArAR9Ft+1ybZu0lBwpSmpwhRXaa85hWtMinMyRAWo=

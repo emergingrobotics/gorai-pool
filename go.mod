@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/emergingrobotics/gorai v0.2.4
 	github.com/emergingrobotics/gorai-aquatemp v0.3.0
-	github.com/emergingrobotics/gorai-pentair v0.2.0
+	github.com/emergingrobotics/gorai-pentair v0.3.0
 	github.com/nats-io/nats-server/v2 v2.15.3
 	github.com/nats-io/nats.go v1.56.0
 )
