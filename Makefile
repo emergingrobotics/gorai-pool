@@ -69,7 +69,7 @@ stack-logs: ## Follow the robot's logs
 	$(COMPOSE) logs -f --tail=100 robot
 
 watch: ## Live view of the running stack's bus (pump, heat pump, samples, problems)
-	@. ./.envrc 2>/dev/null; TZ=$${POOL_TZ:-} GOWORK=off go run ./cmd/pool-watch -nats nats://localhost:$${NATS_PORT:-4222}
+	@. ./.envrc 2>/dev/null; TZ=$$(sed -nE 's/.*"timezone": *"([^"]+)".*/\1/p' $(ROBOT_CONFIG) | head -1) GOWORK=off go run ./cmd/pool-watch -nats nats://localhost:$${NATS_PORT:-4222}
 
 sample-now: ## Run a pool sample now on the running stack and watch it
 	@GOWORK=off go run ./cmd/sample-now -nats nats://localhost:$$(sed -nE 's/^(export )?NATS_PORT=//p' .envrc 2>/dev/null | grep . || echo 4222)

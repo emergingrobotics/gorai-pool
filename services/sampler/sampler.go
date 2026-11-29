@@ -194,7 +194,7 @@ func (s *Sampler) Start(ctx context.Context) error {
 	}
 	s.subs = append(s.subs, sub)
 
-	s.logger.Info("sampler started", "program", s.cfg.program, "at_minute", s.cfg.atMinute, "dry_run", s.cfg.dryRun)
+	s.logger.Info("sampler started", "program", s.cfg.program, "at_minute", s.cfg.atMinute)
 	return nil
 }
 
@@ -237,12 +237,6 @@ func (s *Sampler) sample(ctx context.Context, trigger string) {
 		return
 	}
 	wasOn, _ := hr["power"].(bool)
-
-	if s.cfg.dryRun {
-		s.event("sample_dry_run", map[string]any{"trigger": trigger, "program": s.cfg.program, "heat_pump_was_on": wasOn,
-			"would": "turn heat pump off (if on), start program, wait for readings, stop program, restore heat pump"})
-		return
-	}
 
 	s.saveMarker(ctx, marker{Program: s.cfg.program, HeatPumpWasOn: wasOn, Started: started})
 	res := result{trigger: trigger, mode: "forced", started: started, heatPumpWasOn: wasOn}

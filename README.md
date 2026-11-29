@@ -43,7 +43,7 @@ make stack-down           # stop (data stays in ./data)
 1. **Start:** `make stack-up`. Rebuilds the robot from this checkout, so run it again after
    pulling changes; data in `./data` is kept.
 2. **Watch:** `make watch` in a second terminal (or a `tmux`/`screen` pane, so it keeps
-   going when you disconnect). Times are in `POOL_TZ`. Expect:
+   going when you disconnect). Times are in the `timezone` from `robot.json`. Expect:
    - `PP` a pump line when it starts/stops or changes program, and once a minute while it runs
    - `HP` a heat pump line every 2 minutes
    - `--` a separator at the top of every hour, then `SM sample OK ...` within ~2 minutes
@@ -67,10 +67,6 @@ What a `!!` line means:
 | `sampler sample_skipped reason=...` | A sample did not run (device unavailable, or one already running) | Usually transient |
 | `no ... messages for ...` | A device, or the robot itself (`clock tick`), went quiet | `make stack-status`, `make stack-logs` |
 | `lost the NATS bus` | The stack's NATS is down or restarting | `make stack-status` |
-
-To pause the hourly sampling without stopping data collection, set
-`export SAMPLER_DRY_RUN=true` in `.envrc` and `make stack-up`: samples are then only
-logged, and nothing is switched.
 
 - Data lives in `POOL_DATA_DIR` (`./data/nats`, `./data/vm`). Every container runs as
   `POOL_UID:POOL_GID`, so those files stay yours.
@@ -173,9 +169,7 @@ Events on `gorai.pool.sampler.event`: `sample_started`, `sample_done`,
 make sample-now                    # run a sample now and watch it
 ```
 
-`sample_pool_temp_c` in vmui gives an hourly pool temperature. Set
-`SAMPLER_DRY_RUN=true` in `.envrc` to log what a sample would do without touching
-anything.
+`sample_pool_temp_c` in vmui gives an hourly pool temperature.
 
 ## Pool thermostat
 
@@ -183,7 +177,7 @@ Two targets:
 
 - **HPTT**, the heat pump's own target, set high (in the Aqua Temp app, e.g. 94°F).
   The heat pump then heats hard whenever water flows.
-- **PTT**, the pool target (`POOL_PTT_F`, default 88°F). The `thermostat` service
+- **PTT**, the pool target (`ptt_f` in `robot.json`, 88°F). The `thermostat` service
   stops the pump once the pool reaches it.
 
 The heat pump only heats while the pump runs, so pump run time is what spends the
@@ -195,7 +189,7 @@ energy. The thermostat:
 2. When such a reading is at or above PTT while a program runs, sends the pump
    `stop`. Pentair schedules start it again later; the check repeats each time.
 3. **Filtration first**: it does not stop a program until the pump has run
-   `POOL_MIN_FILTER_HOURS` (default 2, `0` to stop at once) today, local time (`POOL_TZ`). Until then it
+   `min_filter_hours` (2; `0` stops at once) today, in the robot's `timezone`. Until then it
    publishes `stop_deferred` and the heat pump keeps heating past PTT. Run time is
    counted from the pump's readings and kept in NATS KV across restarts.
 4. Never touches the heat pump, and leaves the sampler's forced sample (and its
@@ -211,7 +205,7 @@ State is published every minute on `gorai.pool.thermostat.data` and recorded as
 `pump_stopped`, `stop_failed`, `stop_deferred`, `ptt_changed`.
 `pool-watch` shows a `TH` line when its state changes.
 
-Change PTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; set `POOL_PTT_F` to keep it):
+Change PTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; edit `ptt_f` in `robot.json` to keep it):
 
 ```bash
 nats req gorai.pool.thermostat.command '{"command":"set_ptt","f":86}'
@@ -237,8 +231,7 @@ wall-clock boundary, with every field always present:
 ```
 
 `seq` restarts at 1 when the robot starts, so a gap shows a missed tick and a reset
-shows a restart. Set the zone with `timezone` in `robot.json` (`POOL_TZ` overrides
-it). The clock tick is not recorded; it exists for rules and other robots on the bus.
+shows a restart. Set the zone with `timezone` in `robot.json`. The clock tick is not recorded; it exists for rules and other robots on the bus.
 
 **Weather** (`gorai.pool.weather.data`) is specified in [docs/weather.md](docs/weather.md)
 and the service is built, but it is **not enabled in `robot.json`** until a data source

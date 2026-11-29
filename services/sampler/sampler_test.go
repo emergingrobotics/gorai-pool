@@ -317,18 +317,6 @@ func TestSampleNowCommand(t *testing.T) {
 	h.results.Wait(t, 1)
 }
 
-func TestDryRunTouchesNothing(t *testing.T) {
-	h := newHarness(t, &world{heatOn: true, flows: true}, map[string]any{"dry_run": true})
-	h.start(t)
-	h.s.SampleOnce(context.Background(), "manual")
-	if got := h.w.commands(); len(got) != 0 {
-		t.Fatalf("dry run sent commands: %q", got)
-	}
-	if ev := h.events.Wait(t, 1)[0]; ev["kind"] != "sample_dry_run" {
-		t.Errorf("event = %v", ev)
-	}
-}
-
 func TestConfigErrors(t *testing.T) {
 	for name, conf := range map[string]map[string]any{
 		"no program":   {},

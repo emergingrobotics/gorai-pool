@@ -29,7 +29,6 @@ type config struct {
 	maxReadingAge   time.Duration // older component readings count as unknown
 	cleanupAttempts int
 	cleanupDelay    time.Duration
-	dryRun          bool
 }
 
 func parseConfig(conf map[string]any) (*config, error) {
@@ -103,11 +102,6 @@ func parseConfig(conf map[string]any) (*config, error) {
 	}
 	if c.heatRefresh < 30*time.Second {
 		return nil, fmt.Errorf("heat_pump_refresh must be at least 30s (the heat pump's minimum poll interval)")
-	}
-	if b, ok := conf["dry_run"].(bool); ok {
-		c.dryRun = b
-	} else if s, ok := conf["dry_run"].(string); ok {
-		c.dryRun = s == "true"
 	}
 	return c, nil
 }

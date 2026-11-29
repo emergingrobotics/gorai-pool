@@ -12,9 +12,6 @@ export PENTAIR_DEFAULT_DEVICE=
 export AQUATEMP_USERNAME=
 export AQUATEMP_PASSWORD=
 
-# Time zone for the clock tick.
-export POOL_TZ=America/Los_Angeles
-
 # Host ports (change if something else already uses them).
 export NATS_PORT=4222
 export NATS_MONITOR_PORT=8222
@@ -29,14 +26,8 @@ export POOL_DATA_DIR=./data
 export POOL_UID=1000
 export POOL_GID=1000
 
-# Set to true to pause the hourly pump/heat-pump sampling (samples are only logged).
-export SAMPLER_DRY_RUN=false
-
-# Pool thermostat: stop the pump once the pool reaches PTT (°F), but only after
-# the pump has run POOL_MIN_FILTER_HOURS today. The heat pump's own target
-# (HPTT) is set separately, higher.
-export POOL_PTT_F=88
-export POOL_MIN_FILTER_HOURS=2
+# Robot behaviour (time zone, pool target, filtration hours, sampling) is set
+# in robot.json, not here.
 
 # `make deploy`: cross-compile and copy the robot (binary + robot.json) to
 # ~/gorai-pool/ on this host over ssh/scp. CPU is the host's: amd64 or arm64.
