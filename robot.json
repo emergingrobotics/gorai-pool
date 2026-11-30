@@ -67,7 +67,7 @@
         "robot_id": "pool",
         "ptt_f": 88,
         "min_filter_hours": 1,
-        "swim_windows": ["12:00-17:00"],
+        "swim_windows": ["15:00-17:00"],
         "no_swim_windows": ["21:00-09:00"],
         "heat_program": "TemperatureUp",
         "restart_margin_f": 1,

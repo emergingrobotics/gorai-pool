@@ -121,10 +121,10 @@ deploy: build-cross ## Update the robot on GORAI_POOL_HOST (binary + robot.json;
 	$(REQUIRE_HOST)
 	@ssh $(GORAI_POOL_HOST) 'test -w $(ROBOT_DIR) && systemctl cat gorai-pool.service >/dev/null 2>&1' || { echo "gorai-pool is not installed on $(GORAI_POOL_HOST): make install-services first"; exit 1; }
 	scp -q $(CROSS_BINARY) $(GORAI_POOL_HOST):$(ROBOT_DIR)/gorai-pool.new
-	scp -q $(ROBOT_CONFIG) $(GORAI_POOL_HOST):$(ROBOT_DIR)/robot.json.new
+	scp -q $(ROBOT_CONFIG) $(GORAI_POOL_HOST):$(ROBOT_DIR)/robot.new.json
 	ssh $(GORAI_POOL_HOST) 'set -e; cd $(ROBOT_DIR); chmod 0755 gorai-pool.new; \
-		./gorai-pool.new validate robot.json.new >/dev/null || { ./gorai-pool.new validate robot.json.new; rm -f *.new; exit 1; }; \
-		mv -f gorai-pool.new gorai-pool; mv -f robot.json.new robot.json; \
+		./gorai-pool.new validate robot.new.json >/dev/null || { ./gorai-pool.new validate robot.new.json; rm -f gorai-pool.new robot.new.json; exit 1; }; \
+		mv -f gorai-pool.new gorai-pool; mv -f robot.new.json robot.json; \
 		echo "restarting gorai-pool (a running sample gets up to 3m to finish)"; \
 		sudo -n systemctl restart gorai-pool.service; sleep 5; \
 		systemctl is-active --quiet gorai-pool.service || { journalctl -u gorai-pool -n 30 --no-pager; exit 1; }; \
