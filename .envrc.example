@@ -37,3 +37,9 @@ export GORAI_POOL_CPU=arm64
 # Where the host keeps NATS, VictoriaMetrics and the Pentair session (`make install-services`).
 # Put it on the real data partition, not an SD card or overlayfs root.
 export GORAI_POOL_DATA_DIR=/data/gorai-pool
+
+# AWS host er-pool (er/aws/servers/terraform pool.tf): make aws-env / aws-release / aws-status.
+# Defaults shown; POOL_RELEASE_BUCKET defaults to er-gorai-pool-<account>.
+#export POOL_AWS_PROFILE=herlein-main-2025
+#export POOL_AWS_REGION=us-west-2
+#export POOL_ENV_PARAMETER=/er/pool/gorai-pool-env

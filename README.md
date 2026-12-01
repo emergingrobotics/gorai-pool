@@ -72,6 +72,25 @@ What a `!!` line means:
 The logins reach the host only through `make install-services` (`/etc/gorai-pool/env`);
 `make deploy` copies just the binary and `robot.json`.
 
+## Running on AWS (er-pool)
+
+`er/aws/servers/terraform/pool.tf` builds **er-pool**: an Ubuntu 24.04 arm64 instance
+with no inbound ports (SSM and ZeroTier only) that runs the same three systemd services
+and doubles as a dev box. Its cloud-init installs the stack from two places this repo
+writes to:
+
+```bash
+make aws-env       # PENTAIR_*/AQUATEMP_* from .envrc -> SSM SecureString /er/pool/gorai-pool-env
+make aws-release   # arm64 binary + robot.json + install-services.sh -> s3://er-gorai-pool-<account>/release/,
+                   # then re-runs the installer on the instance via SSM (restarts only what changed)
+make aws-status    # the services, ZeroTier and the dev-environment bootstrap, via SSM
+make watch HOST=er-pool   # over ZeroTier (NATS 4222 is never public)
+```
+
+S3 is the source of truth there: a rebuilt instance installs the latest release, so use
+`make aws-release`, not `make deploy`, for er-pool. Only one robot may drive the pump:
+keep nano1's `gorai-pool` stopped and disabled while er-pool runs.
+
 ## Local testing (Docker)
 
 Docker is only for trying things on a dev machine; never run it on the pool host as well,
