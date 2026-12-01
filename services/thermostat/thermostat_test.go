@@ -599,3 +599,97 @@ func TestSwimTodaySurvivesRestart(t *testing.T) {
 		t.Fatalf("today's windows after restart = %v, want [12:00-14:00]", got)
 	}
 }
+
+// restart closes the harness's thermostat and starts a new one on the same bus
+// and KV, as a deploy or crash would.
+func (h *harness) restart(conf map[string]any) {
+	h.t.Helper()
+	h.settle()
+	_ = h.th.Close(context.Background())
+	c := map[string]any{"robot_id": "pool", "ptt_f": 88.0, "min_filter_hours": 0.0, "timezone": "America/Regina"}
+	for k, v := range conf {
+		c[k] = v
+	}
+	v, err := New(context.Background(), natstest.Deps{"nats": h.nc, "pool-pump": h.pump}, c)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.th = v.(*Thermostat)
+	if err := h.th.Start(context.Background()); err != nil {
+		h.t.Fatal(err)
+	}
+	th := h.th
+	h.t.Cleanup(func() { _ = th.Close(context.Background()) })
+}
+
+func (h *harness) ownRun() bool {
+	h.th.mu.Lock()
+	defer h.th.mu.Unlock()
+	return h.th.ownRun
+}
+
+// A restart in the middle of a heating run must not leave the pump heating
+// after the swimming window (it did: the run was only remembered in memory).
+func TestHeatingRunSurvivesRestart(t *testing.T) {
+	h := newHarness(t, swimConf())
+	h.pumpReading(-2*time.Minute, false, "")
+	h.sample(-time.Minute, 30.0)
+	h.settle()
+	h.pumpReading(-30*time.Second, true, "Afternoon20")
+	h.restart(swimConf())
+	if !h.ownRun() {
+		t.Fatal("heating run not restored after restart")
+	}
+	h.pumpReading(0, true, "Afternoon20")
+	h.settle()
+	h.th.mu.Lock()
+	later := time.Now().Add(2 * time.Hour)
+	h.th.now = func() time.Time { return later }
+	h.th.mu.Unlock()
+	h.send("gorai.pool.clock.data", 0, map[string]any{"minute": 0.0})
+	h.settle()
+	if got := h.pump.commands(); len(got) != 2 || got[1] != "stop" {
+		t.Fatalf("pump commands = %v, want start then stop", got)
+	}
+	waitKinds(t, h.events, "heat_started", "swim_window_ended", "pump_stopped")
+	// The run is over: a further restart has nothing to resume.
+	h.restart(swimConf())
+	if h.ownRun() {
+		t.Fatal("ended heating run restored after restart")
+	}
+}
+
+func TestHeatingRunEndsWhenAnotherProgramTakesOver(t *testing.T) {
+	h := newHarness(t, swimConf())
+	h.pumpReading(-2*time.Minute, false, "")
+	h.sample(-time.Minute, 30.0)
+	h.settle()
+	h.pumpReading(-30*time.Second, true, "Afternoon20")
+	h.settle()
+	if !h.ownRun() {
+		t.Fatal("no heating run after start")
+	}
+	h.pumpReading(-10*time.Second, true, "Quick Clean")
+	h.settle()
+	if h.ownRun() {
+		t.Fatal("another program's run still counted as the thermostat's")
+	}
+	h.send("gorai.pool.clock.data", 0, map[string]any{"minute": 0.0}) // saves the end
+	h.settle()
+	h.restart(swimConf())
+	if h.ownRun() {
+		t.Fatal("replaced heating run restored after restart")
+	}
+}
+
+func TestYesterdaysHeatingRunIsNotRestored(t *testing.T) {
+	h := newHarness(t, swimConf())
+	if _, err := h.th.kv.Put(context.Background(), runKey,
+		[]byte(time.Now().Add(-26*time.Hour).UTC().Format(time.RFC3339))); err != nil {
+		t.Fatal(err)
+	}
+	h.restart(swimConf())
+	if h.ownRun() {
+		t.Fatal("yesterday's heating run restored")
+	}
+}

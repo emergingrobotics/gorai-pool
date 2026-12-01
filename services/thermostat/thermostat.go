@@ -21,7 +21,8 @@
 //     restart_margin_f and the pump is off, start heat_program to heat it; the
 //     PTT check above stops it. With the pump off the pool temperature comes
 //     from the sampler's hourly reading (at most max_sample_age old). A run the
-//     thermostat started is stopped when the swimming window ends.
+//     thermostat started is stopped when the swimming window ends; that it
+//     started the run is saved in KV, so a restart mid-run does not forget it.
 //   - no_swim_windows: nobody swims. Any program (other than the sampler's) is
 //     stopped, whatever the temperature, once the day's filtration is met. The
 //     thermostat never starts the pump here; the sampler still reads the
@@ -71,6 +72,12 @@ func init() {
 
 const kvBucket = "gorai_pool_thermostat"
 
+// runKey holds when the thermostat started the current heating run (RFC 3339),
+// and is deleted once that run is over. A restart in the middle of a run (a
+// deploy, a crash, a reboot) restores it, so the run still ends with the
+// swimming window instead of heating on until the no-swim window.
+const runKey = "heat_run"
+
 // device is what the thermostat needs from the pump component.
 type device interface {
 	DoCommand(ctx context.Context, cmd map[string]any) (map[string]any, error)
@@ -103,7 +110,7 @@ type Thermostat struct {
 	deferredOnRun bool // stop_deferred is published once per run, not per reading
 	starting      bool
 	lastStart     time.Time
-	ownRun        bool     // the current run was started by the thermostat to heat
+	ownRun        bool     // the current run was started by the thermostat to heat (saved as runKey)
 	swimDay       string   // local date swimToday applies to ("" = no override)
 	swimToday     []window // that day's swimming windows, in place of cfg.swim
 
@@ -112,6 +119,9 @@ type Thermostat struct {
 	cancel context.CancelFunc
 	runCtx context.Context
 	wg     sync.WaitGroup
+
+	runSaveMu sync.Mutex // serialises saveRun; held before mu, never inside it
+	savedRun  string     // runKey's value as last read or written ("" = none)
 }
 
 // New builds the service. The pump component must be in the same robot.
@@ -177,6 +187,7 @@ func (t *Thermostat) Start(ctx context.Context) error {
 	t.mu.Unlock()
 	t.loadFilter(ctx)
 	t.loadSwim(ctx)
+	t.loadRun(ctx)
 
 	handlers := []struct {
 		subject string
@@ -234,6 +245,10 @@ func (t *Thermostat) onPump(m map[string]any) {
 	t.pumpRunning, t.pumpAt = running, ts
 	if name, _ := m["active_program_name"].(string); name != "" || !running {
 		t.pumpProgram = name
+	}
+	// Someone (a schedule, a person) replaced the heating program: not ours any more.
+	if running && t.pumpProgram != "" && t.pumpProgram != t.cfg.heatProgram {
+		t.ownRun = false
 	}
 	switch {
 	case !flowing:
@@ -427,18 +442,20 @@ func (t *Thermostat) start(fields map[string]any) {
 		err = fmt.Errorf("%v", reply["error"])
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.starting = false
 	t.lastStart = t.now()
 	if err != nil {
 		fields["error"] = err.Error()
 		t.event("start_failed", fields)
 		t.logger.Warn("start heating failed", "program", t.cfg.heatProgram, "error", err)
+		t.mu.Unlock()
 		return
 	}
 	t.ownRun = true
 	t.event("heat_started", fields)
 	t.logger.Info("pool below target in a swimming window: heating", "pool_temp_c", fields["pool_temp_c"], "program", t.cfg.heatProgram)
+	t.mu.Unlock()
+	t.saveRun()
 }
 
 // stop sends the pump "stop" (whatever program is running).
@@ -464,6 +481,7 @@ func (t *Thermostat) stop(fields map[string]any) {
 		t.logger.Info("pump stopped", "reason", fields["reason"], "pool_temp_c", fields["pool_temp_c"], "ptt_f", fields["ptt_f"], "program", fields["program"])
 	}
 	t.mu.Unlock()
+	t.saveRun()
 }
 
 // onSampler notes a forced sample in progress.
@@ -492,6 +510,7 @@ func (t *Thermostat) onTick() {
 	t.mu.Unlock()
 	t.publish(t.dataSubject, st)
 	t.saveFilter(day, ft)
+	t.saveRun() // a run that ended on a pump reading
 }
 
 func (t *Thermostat) stateLocked() map[string]any {
@@ -702,6 +721,72 @@ func (t *Thermostat) saveFilter(day string, d time.Duration) {
 	}
 }
 
+// loadRun restores a heating run the thermostat started before a restart. Only
+// today's: an older one was ended by the no-swim window (or is someone else's
+// problem now). The first pump reading says whether it is still going.
+func (t *Thermostat) loadRun(ctx context.Context) {
+	if t.kv == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	entry, err := t.kv.Get(ctx, runKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return
+	}
+	if err != nil {
+		t.logger.Warn("read heating run", "error", err)
+		return
+	}
+	raw := string(entry.Value())
+	t.runSaveMu.Lock()
+	t.savedRun = raw
+	t.runSaveMu.Unlock()
+	started, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.dayOf(started) != t.dayOf(t.now()) {
+		return
+	}
+	t.ownRun, t.lastStart = true, started
+	t.logger.Info("resuming the heating run started before the restart", "started", raw, "program", t.cfg.heatProgram)
+}
+
+// saveRun writes runKey when ownRun changed: the start time, or a delete. The
+// snapshot is taken under runSaveMu so a later state never loses to an earlier one.
+func (t *Thermostat) saveRun() {
+	if t.kv == nil {
+		return
+	}
+	t.runSaveMu.Lock()
+	defer t.runSaveMu.Unlock()
+	t.mu.Lock()
+	val := ""
+	if t.ownRun {
+		val = t.lastStart.UTC().Format(time.RFC3339)
+	}
+	t.mu.Unlock()
+	if val == t.savedRun {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var err error
+	if val == "" {
+		err = t.kv.Delete(ctx, runKey)
+	} else {
+		_, err = t.kv.Put(ctx, runKey, []byte(val))
+	}
+	if err != nil {
+		t.logger.Warn("save heating run", "error", err)
+		return
+	}
+	t.savedRun = val
+}
+
 // event publishes on the event subject. Callers may hold mu.
 func (t *Thermostat) event(kind string, fields map[string]any) {
 	ev := map[string]any{"ts": t.now().UTC().Format(time.RFC3339), "kind": kind}
@@ -736,6 +821,7 @@ func (t *Thermostat) Close(ctx context.Context) error {
 		return nil
 	}
 	t.saveFilter(day, ft)
+	t.saveRun()
 	cancel()
 	done := make(chan struct{})
 	go func() { t.wg.Wait(); close(done) }()
