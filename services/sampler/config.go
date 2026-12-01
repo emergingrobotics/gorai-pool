@@ -29,6 +29,13 @@ type config struct {
 	maxReadingAge   time.Duration // older component readings count as unknown
 	cleanupAttempts int
 	cleanupDelay    time.Duration
+
+	// sampleOnStart takes a sample as soon as both components report after the
+	// robot starts, so the pool temperature is known without waiting for the
+	// next at_minute. startupWait bounds how long it waits for them.
+	sampleOnStart bool
+	startupWait   time.Duration
+	startupPoll   time.Duration
 }
 
 func parseConfig(conf map[string]any) (*config, error) {
@@ -43,6 +50,9 @@ func parseConfig(conf map[string]any) (*config, error) {
 		maxReadingAge:   3 * time.Minute,
 		cleanupAttempts: 4,
 		cleanupDelay:    20 * time.Second,
+		sampleOnStart:   true,
+		startupWait:     10 * time.Minute,
+		startupPoll:     15 * time.Second,
 	}
 	for _, key := range []string{"robot_id", "namespace", "robot_name"} {
 		if s, _ := conf[key].(string); s != "" {
@@ -78,6 +88,13 @@ func parseConfig(conf map[string]any) (*config, error) {
 	str("pump_subject", &c.pumpSubject)
 	str("heat_pump_subject", &c.heatPumpSubject)
 
+	if v, ok := conf["sample_on_start"]; ok {
+		b, ok := v.(bool)
+		if !ok {
+			return nil, fmt.Errorf("sample_on_start must be true or false")
+		}
+		c.sampleOnStart = b
+	}
 	if v, ok := conf["at_minute"]; ok {
 		n, ok := v.(float64)
 		if !ok || n < 0 || n > 59 || n != float64(int(n)) {
@@ -85,7 +102,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 		}
 		c.atMinute = int(n)
 	}
-	for key, dst := range map[string]*time.Duration{"max_wait": &c.maxWait, "heat_pump_refresh": &c.heatRefresh, "min_flow_time": &c.minFlowTime} {
+	for key, dst := range map[string]*time.Duration{"max_wait": &c.maxWait, "heat_pump_refresh": &c.heatRefresh, "min_flow_time": &c.minFlowTime, "startup_wait": &c.startupWait} {
 		if s, _ := conf[key].(string); s != "" {
 			d, err := time.ParseDuration(s)
 			if err != nil {
@@ -99,6 +116,9 @@ func parseConfig(conf map[string]any) (*config, error) {
 	}
 	if c.minFlowTime < 0 || c.minFlowTime >= c.maxWait {
 		return nil, fmt.Errorf("min_flow_time must be at least 0 and less than max_wait")
+	}
+	if c.startupWait < time.Minute {
+		return nil, fmt.Errorf("startup_wait must be at least 1m")
 	}
 	if c.heatRefresh < 30*time.Second {
 		return nil, fmt.Errorf("heat_pump_refresh must be at least 30s (the heat pump's minimum poll interval)")

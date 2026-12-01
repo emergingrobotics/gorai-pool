@@ -138,6 +138,10 @@ func newHarness(t *testing.T, w *world, conf map[string]any) harness {
 	s := svc.(*Sampler)
 	s.cfg.cleanupDelay = 5 * time.Millisecond
 	s.cfg.minFlowTime = 0 // the fake publishes the heat pump reading right after flow
+	if _, ok := conf["sample_on_start"]; !ok {
+		s.cfg.sampleOnStart = false // most tests drive samples themselves
+	}
+	s.cfg.startupPoll = 5 * time.Millisecond
 	return harness{
 		w: w, s: s, nc: nc,
 		results: natstest.Collect(t, nc, "gorai.pool.sampler.data"),
@@ -317,6 +321,41 @@ func TestSampleNowCommand(t *testing.T) {
 	h.results.Wait(t, 1)
 }
 
+func TestSamplesOnStart(t *testing.T) {
+	h := newHarness(t, &world{heatOn: true, flows: true}, map[string]any{"sample_on_start": true})
+	h.start(t)
+	r := h.results.Wait(t, 1)[0]
+	if r["trigger"] != "startup" || r["mode"] != "forced" || r["ok"] != true || r["pool_temp_c"] != 26.5 {
+		t.Fatalf("result = %v", r)
+	}
+}
+
+// After a crash mid-sample, the leftover cleanup runs first, then the startup
+// sample.
+func TestStartupSampleFollowsRecovery(t *testing.T) {
+	h := newHarness(t, &world{heatOn: false, flows: true}, map[string]any{"sample_on_start": true})
+	js, _ := jetstream.New(h.nc)
+	kv, err := js.CreateOrUpdateKeyValue(context.Background(), jetstream.KeyValueConfig{Bucket: kvBucket})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(marker{Program: "Gorai", HeatPumpWasOn: true, Started: time.Now()})
+	if _, err := kv.Put(context.Background(), kvKey, b); err != nil {
+		t.Fatal(err)
+	}
+	h.start(t)
+	if r := h.results.Wait(t, 1)[0]; r["trigger"] != "startup" || r["ok"] != true {
+		t.Fatalf("result = %v", r)
+	}
+	want := []string{
+		"pump stop_program Gorai", "heat set_power true", // recovery
+		"heat set_power false", "pump start_program Gorai", "pump stop_program Gorai", "heat set_power true",
+	}
+	if got := h.w.commands(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("commands:\n got %q\nwant %q", got, want)
+	}
+}
+
 func TestConfigErrors(t *testing.T) {
 	for name, conf := range map[string]map[string]any{
 		"no program":   {},
@@ -324,6 +363,8 @@ func TestConfigErrors(t *testing.T) {
 		"short wait":   {"program": "Gorai", "max_wait": "5s"},
 		"fast refresh": {"program": "Gorai", "heat_pump_refresh": "5s"},
 		"long settle":  {"program": "Gorai", "min_flow_time": "10m"},
+		"start flag":   {"program": "Gorai", "sample_on_start": "yes"},
+		"start wait":   {"program": "Gorai", "startup_wait": "5s"},
 	} {
 		if _, err := parseConfig(conf); err == nil {
 			t.Errorf("%s: expected an error", name)

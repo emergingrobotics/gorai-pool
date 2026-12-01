@@ -56,7 +56,8 @@
         "at_minute": 0,
         "max_wait": "5m",
         "heat_pump_refresh": "30s",
-        "min_flow_time": "30s"
+        "min_flow_time": "30s",
+        "sample_on_start": true
       }
     },
     {
@@ -67,7 +68,7 @@
         "robot_id": "pool",
         "ptt_f": 88,
         "min_filter_hours": 1,
-        "swim_windows": ["15:00-17:00"],
+        "swim_windows": ["12:00-17:00"],
         "no_swim_windows": ["21:00-09:00"],
         "heat_program": "TemperatureUp",
         "restart_margin_f": 1,
@@ -113,7 +114,7 @@
             "event_subject": "gorai.pool.sampler.event",
             "enums": {
               "mode": { "observed": 0, "forced": 1 },
-              "trigger": { "schedule": 0, "manual": 1 }
+              "trigger": { "schedule": 0, "manual": 1, "startup": 2 }
             }
           }
         ]

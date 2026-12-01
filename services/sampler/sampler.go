@@ -19,6 +19,11 @@
 // JetStream KV records a sample in progress, so if the robot dies mid-sample it
 // finishes the cleanup when it starts again.
 //
+// When the robot starts (sample_on_start, on by default) a sample is also taken
+// as soon as both components report fresh readings, so the pool temperature is
+// known right away instead of up to an hour later. It runs after any leftover
+// cleanup and is dropped if a scheduled or manual sample got there first.
+//
 // Results go to gorai.<robot_id>.<name>.data (one message per sample) and
 // gorai.<robot_id>.<name>.event. Publishing {"command":"sample_now"} on
 // gorai.<robot_id>.<name>.command runs a sample immediately.
@@ -32,6 +37,7 @@ import (
 	"log/slog"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -73,7 +79,8 @@ type Sampler struct {
 
 	dataSubject, eventSubject, commandSubject string
 
-	busy sync.Mutex // held for the whole of a sample
+	busy    sync.Mutex  // held for the whole of a sample
+	sampled atomic.Bool // a sample result has been published since Start
 
 	mu     sync.Mutex
 	kv     jetstream.KeyValue // nil when JetStream is unavailable
@@ -145,16 +152,25 @@ func (s *Sampler) Start(ctx context.Context) error {
 
 	// Read the marker before anything can start a new sample (which writes its
 	// own marker), and hold the sample lock until the leftover is cleaned up.
+	var leftover *marker
 	if s.kv != nil {
 		if mk, ok := s.readMarker(ctx); ok {
 			s.busy.Lock()
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
-				defer s.busy.Unlock()
-				s.finishUnfinished(runCtx, mk)
-			}()
+			leftover = &mk
 		}
+	}
+	if leftover != nil || s.cfg.sampleOnStart {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			if leftover != nil {
+				s.finishUnfinished(runCtx, *leftover)
+				s.busy.Unlock()
+			}
+			if s.cfg.sampleOnStart {
+				s.startupSample(runCtx)
+			}
+		}()
 	}
 
 	sub, err := s.conn.Subscribe(s.cfg.triggerSubject, func(m *nats.Msg) {
@@ -194,8 +210,33 @@ func (s *Sampler) Start(ctx context.Context) error {
 	}
 	s.subs = append(s.subs, sub)
 
-	s.logger.Info("sampler started", "program", s.cfg.program, "at_minute", s.cfg.atMinute)
+	s.logger.Info("sampler started", "program", s.cfg.program, "at_minute", s.cfg.atMinute, "sample_on_start", s.cfg.sampleOnStart)
 	return nil
+}
+
+// startupSample waits (at most startup_wait) for both components to report
+// fresh readings, then takes a sample, unless one has already been taken.
+func (s *Sampler) startupSample(ctx context.Context) {
+	deadline := s.now().Add(s.cfg.startupWait)
+	var err error
+	for {
+		if s.sampled.Load() {
+			return
+		}
+		if _, err = s.fresh(ctx, s.pump); err == nil {
+			if _, err = s.fresh(ctx, s.heatPump); err == nil {
+				s.SampleOnce(ctx, "startup")
+				return
+			}
+		}
+		if !s.now().Before(deadline) {
+			s.skip("startup", "components_unavailable", err)
+			return
+		}
+		if !sleep(ctx, s.cfg.startupPoll) {
+			return
+		}
+	}
 }
 
 func (s *Sampler) goSample(ctx context.Context, trigger string) {
@@ -511,6 +552,7 @@ func (s *Sampler) publishResult(r result) {
 		out["error"] = r.err
 	}
 	s.publish(s.dataSubject, out)
+	s.sampled.Store(true)
 	kind := "sample_done"
 	if r.err != "" || r.timedOut {
 		kind = "sample_incomplete"
