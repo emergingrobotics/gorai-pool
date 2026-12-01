@@ -1,0 +1,174 @@
+# Alert rules for the pool host, evaluated by vmalert against VictoriaMetrics
+# (scripts/install-services.sh installs this file as /etc/gorai-pool/alerts.yml;
+# make aws-publish ships it). Alertmanager delivers what fires (ALERT_* in
+# .envrc). Severity: critical = something is broken now; warning = look today.
+#
+# Robot-derived alerts only fire while gorai-pool.service is active, so a
+# deliberate `make aws-stop` does not page; a crash loop or a failed unit does.
+#
+# Check before committing: make alerts-check
+
+groups:
+  - name: robot
+    interval: 30s
+    rules:
+      - alert: RobotHung
+        expr: >-
+          (time() - max(gorai_recorder_last_write_timestamp_seconds)) > 300
+          and on() max(node_systemd_unit_state{name="gorai-pool.service",state="active"}) == 1
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "gorai-pool is running but has written nothing to VictoriaMetrics for {{ $value | humanizeDuration }}"
+
+      - alert: UnitCrashLooping
+        expr: increase(node_systemd_service_restart_total[30m]) > 2
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.name }} restarted {{ $value | printf \"%.0f\" }} times in 30m"
+
+      - alert: UnitFailed
+        expr: node_systemd_unit_state{state="failed"} == 1
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.name }} has failed"
+
+      - alert: ServiceDown
+        expr: >-
+          node_systemd_unit_state{state="active",
+            name=~"(nats-server|victoriametrics|vmalert|alertmanager|zerotier-one)[.]service"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.name }} is not running"
+
+      - alert: ScrapeTargetDown
+        expr: up{job!="gorai-pool"} == 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "VictoriaMetrics cannot scrape {{ $labels.job }} ({{ $labels.instance }})"
+
+      - alert: SamplesFailing
+        expr: >-
+          (max_over_time(sample_ok[150m]) < 1 or absent_over_time(sample_ok[150m]))
+          and on() max(node_systemd_unit_state{name="gorai-pool.service",state="active"}) == 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "no successful pool sample in 2.5h: the robot is blind to the pool temperature"
+
+      - alert: RecorderErrors
+        expr: >-
+          increase(gorai_recorder_write_errors_total[15m]) > 0
+          or increase(gorai_recorder_dropped_samples_total[15m]) > 0
+          or increase(gorai_recorder_decode_errors_total[15m]) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "the recorder is failing to write or decode readings ({{ $value | printf \"%.0f\" }} in 15m)"
+
+  - name: equipment
+    interval: 30s
+    rules:
+      - alert: PumpOffline
+        expr: pool_pump_online == 0
+        for: 15m
+        labels: { severity: critical }
+        annotations:
+          summary: "the pool pump has been offline in Pentair Home for 15m"
+
+      - alert: HeatPumpOffline
+        expr: heat_pump_online == 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "the heat pump has been offline in Aqua Temp for 15m"
+
+      - alert: EquipmentReadingsMissing
+        expr: >-
+          (absent_over_time(pool_pump_online[15m]) or absent_over_time(heat_pump_online[15m]))
+          and on() max(node_systemd_unit_state{name="gorai-pool.service",state="active"}) == 1
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "the robot is running but has no pump or heat pump readings for 15m (vendor cloud or login problem)"
+
+      - alert: PumpAlarm
+        expr: pool_pump_alarm > 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "the pool pump reports an alarm (bits {{ $value }})"
+
+      - alert: HeatPumpFault
+        expr: heat_pump_fault > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "the heat pump reports a fault"
+
+      - alert: PumpRunningInNoSwimWindow
+        expr: >-
+          thermostat_in_no_swim_window == 1 and thermostat_pump_running == 1
+          and thermostat_filter_met == 1
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "the pump has run 30m in the no-swim window after filtration was met: the thermostat's stop is not working"
+
+      - alert: PoolOverTarget
+        expr: >-
+          thermostat_pool_temp_c > thermostat_ptt_c + 1 and thermostat_pump_running == 1
+          and thermostat_filter_met == 1
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "the pump is still heating with the pool {{ $value | printf \"%.1f\" }} °C, over 1 °C above target"
+
+  - name: host
+    interval: 1m
+    rules:
+      - alert: DiskFilling
+        expr: >-
+          node_filesystem_avail_bytes{mountpoint=~"/|/data"}
+          / node_filesystem_size_bytes{mountpoint=~"/|/data"} < 0.15
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.mountpoint }} has {{ $value | humanizePercentage }} free"
+
+      - alert: DiskAlmostFull
+        expr: >-
+          node_filesystem_avail_bytes{mountpoint=~"/|/data"}
+          / node_filesystem_size_bytes{mountpoint=~"/|/data"} < 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.mountpoint }} has {{ $value | humanizePercentage }} free"
+
+      - alert: MemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "only {{ $value | humanizePercentage }} of memory is available"
+
+      - alert: ClockNotSynced
+        expr: node_timex_sync_status == 0
+        for: 30m
+        labels: { severity: warning }
+        annotations:
+          summary: "the system clock is not synchronised (swim windows and schedules depend on it)"
+
+  # Always firing. Alertmanager sends it to ALERT_HEARTBEAT_URL every minute; an
+  # outside service (healthchecks.io etc.) alerts when the pings stop, which is
+  # the only way to hear about this whole host, vmalert or Alertmanager dying.
+  - name: meta
+    interval: 30s
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels: { severity: none }
+        annotations:
+          summary: "alerting pipeline is alive"

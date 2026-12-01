@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Remove everything scripts/install-services.sh installed on a host: the
-# gorai-pool, nats-server and victoriametrics services, their binaries, config,
-# sudoers drop-in, the service user, and (after archiving it) the data.
+# gorai-pool, nats-server, victoriametrics, node_exporter, alertmanager and
+# vmalert services, their binaries, config, sudoers drop-in, the service user,
+# and (after archiving it) the data.
 #
 #   sudo DATA_DIR=/data/gorai-pool ARCHIVE=/home/me/gorai-pool-data.tar.gz ./uninstall-services.sh
 #
@@ -9,7 +10,7 @@
 # the archive back to your home directory).
 #
 # Settings:
-#   DATA_DIR      /var/lib/gorai-pool   data to archive and delete (nats/, vm/, pentair/)
+#   DATA_DIR      /var/lib/gorai-pool   data to archive and delete (nats/, vm/, pentair/, alertmanager/)
 #   ARCHIVE       (required)            tar.gz of DATA_DIR written before it is deleted;
 #                                       "none" deletes the data without an archive
 #   KEEP_DATA     0                     1 = leave DATA_DIR in place
@@ -24,7 +25,7 @@ DATA_DIR=${DATA_DIR:-/var/lib/gorai-pool}
 ARCHIVE=${ARCHIVE:-}
 KEEP_DATA=${KEEP_DATA:-0}
 SERVICE_USER=${SERVICE_USER:-gorai}
-UNITS=(gorai-pool victoriametrics nats-server)
+UNITS=(gorai-pool vmalert alertmanager node_exporter victoriametrics nats-server)
 
 log() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -67,8 +68,9 @@ systemctl daemon-reload
 systemctl reset-failed "${UNITS[@]}" 2>/dev/null || true
 
 log "removing binaries, config and sudoers drop-in"
-rm -f /usr/local/bin/nats-server /usr/local/bin/victoria-metrics /etc/sudoers.d/gorai-pool
-rm -rf /etc/nats /etc/gorai-pool /opt/gorai-pool
+rm -f /usr/local/bin/nats-server /usr/local/bin/victoria-metrics /usr/local/bin/node_exporter \
+	/usr/local/bin/alertmanager /usr/local/bin/amtool /usr/local/bin/vmalert /etc/sudoers.d/gorai-pool
+rm -rf /etc/nats /etc/victoriametrics /etc/alertmanager /etc/gorai-pool /opt/gorai-pool
 
 if [ "$KEEP_DATA" = 1 ]; then
 	log "keeping $DATA_DIR"

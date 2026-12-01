@@ -53,7 +53,7 @@ COMPOSE := docker compose --env-file .envrc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs uninstall-services aws-env aws-publish aws-install aws-start aws-stop aws-status clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs uninstall-services alerts-check aws-env aws-publish aws-install aws-start aws-stop aws-status aws-alerts aws-test-alert clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -76,6 +76,10 @@ test: ## Run unit tests
 
 test-race: ## Run unit tests with the race detector
 	go test -race ./...
+
+# vmalert's own parser (Docker, local testing only): the same check the installer runs.
+alerts-check: ## Validate alerts.yml with vmalert -dryRun
+	docker run --rm -v $(CURDIR)/alerts.yml:/alerts.yml:ro victoriametrics/vmalert:v1.110.0 -dryRun -rule=/alerts.yml
 
 check: ## gofmt check, go vet, tests with -race
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "gofmt needed"; exit 1; }
@@ -143,14 +147,14 @@ install-services: build-cross ## Install NATS + VictoriaMetrics + robot as syste
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
 	@stage=$$(ssh $(GORAI_POOL_HOST) 'umask 077; mktemp -d /tmp/gorai-pool-install.XXXXXX') && \
 	trap "ssh $(GORAI_POOL_HOST) 'rm -rf $$stage'" EXIT && \
-	scp -q scripts/install-services.sh $(CROSS_BINARY) $(ROBOT_CONFIG) .envrc $(GORAI_POOL_HOST):$$stage/ && \
+	scp -q scripts/install-services.sh $(CROSS_BINARY) $(ROBOT_CONFIG) alerts.yml .envrc $(GORAI_POOL_HOST):$$stage/ && \
 	ssh -t $(GORAI_POOL_HOST) "sudo env DATA_DIR=$(GORAI_POOL_DATA_DIR) $(INSTALL_ENV) \
 		ROBOT_BIN=$$stage/$(notdir $(CROSS_BINARY)) ROBOT_CONFIG=$$stage/$(notdir $(ROBOT_CONFIG)) ROBOT_ENV=$$stage/.envrc \
 		bash $$stage/install-services.sh"
 
 host-status: ## Show the systemd stack on GORAI_POOL_HOST
 	$(REQUIRE_HOST)
-	@ssh $(GORAI_POOL_HOST) 'for u in gorai-pool nats-server victoriametrics; do printf "%-16s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done'
+	@ssh $(GORAI_POOL_HOST) 'for u in gorai-pool nats-server victoriametrics node_exporter vmalert alertmanager; do printf "%-16s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done'
 
 host-logs: ## Follow the robot's journal on GORAI_POOL_HOST
 	$(REQUIRE_HOST)
@@ -169,19 +173,19 @@ uninstall-services: ## Remove the whole stack + data from UNINSTALL_HOST=<host> 
 		scp -q $(UNINSTALL_HOST):$$a "$$HOME/$$a" && echo "data archive: $$HOME/$$a (also ~/$$a on $(UNINSTALL_HOST))"; \
 	fi
 
-aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins from .envrc in SSM (POOL_ENV_PARAMETER)
+aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins and ALERT_* delivery settings from .envrc in SSM (POOL_ENV_PARAMETER)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
 	@f=$$(mktemp); trap 'rm -f "$$f"' EXIT; chmod 600 "$$f"; \
-	sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((PENTAIR|AQUATEMP)_[A-Z0-9_]+=.*)$$/\2/p' .envrc | grep -v '^PENTAIR_TOKEN_FILE=' > "$$f"; \
+	sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((PENTAIR|AQUATEMP|ALERT)_[A-Z0-9_]+=.*)$$/\2/p' .envrc | grep -v '^PENTAIR_TOKEN_FILE=' > "$$f"; \
 	grep -q '^PENTAIR_USERNAME=.' "$$f" && grep -q '^AQUATEMP_USERNAME=.' "$$f" || { echo ".envrc needs PENTAIR_USERNAME and AQUATEMP_USERNAME"; exit 1; }; \
 	$(AWS_POOL) ssm put-parameter --name $(POOL_ENV_PARAMETER) --type SecureString --overwrite \
 		--value "file://$$f" --query Version --output text >/dev/null && \
-	echo "logins stored in SSM $(POOL_ENV_PARAMETER) ($$(cut -d= -f1 "$$f" | tr '\n' ' '))"
+	echo "stored in SSM $(POOL_ENV_PARAMETER): $$(cut -d= -f1 "$$f" | tr '\n' ' ')(make aws-install applies them)"
 
 # Releases are built from the committed HEAD only: a clean export per commit in
 # bin/aws-release/<sha>/ (GOWORK=off: tagged dependencies, never the workspace's
 # local checkouts), so uncommitted work in this checkout is never published.
-aws-publish: ## AWS: build the committed HEAD and copy it (binary, robot.json, installer, VERSION) to S3; installs nothing
+aws-publish: ## AWS: build the committed HEAD and copy it (binary, robot.json, alerts.yml, installer, VERSION) to S3; installs nothing
 	@sha=$$(git rev-parse HEAD); v=$$(git describe --always); d=bin/aws-release/$$sha; \
 	if [ ! -f "$$d/gorai-pool" ]; then \
 		mkdir -p "$$d" && git archive "$$sha" | tar -x -C "$$d" && \
@@ -189,7 +193,7 @@ aws-publish: ## AWS: build the committed HEAD and copy it (binary, robot.json, i
 	fi; \
 	echo "$$v" > "$$d/VERSION"; \
 	b=$(POOL_BUCKET); \
-	for f in gorai-pool robot.json scripts/install-services.sh VERSION; do \
+	for f in gorai-pool robot.json alerts.yml scripts/install-services.sh VERSION; do \
 		$(AWS_POOL) s3 cp --quiet "$$d/$$f" "s3://$$b/release/$$(basename $$f)" || exit 1; \
 	done; \
 	echo "published $$v (committed HEAD) to s3://$$b/release/ (make aws-install to install it)"; \
@@ -206,11 +210,21 @@ aws-start: ## AWS: enable and start the robot on er-pool (it will drive the pump
 aws-stop: ## AWS: stop and disable the robot on er-pool (stays off across reboots and installs)
 	@SSM_TIMEOUT=300 $(AWS_SSM) 'systemctl disable --now gorai-pool' 'echo "gorai-pool: $$(systemctl is-enabled gorai-pool), $$(systemctl is-active gorai-pool)"'
 
-aws-status: ## AWS: robot, NATS, VictoriaMetrics, ZeroTier and the dev bootstrap on er-pool (via SSM)
-	@$(AWS_SSM) 'for u in gorai-pool nats-server victoriametrics zerotier-one er-dev-bootstrap; do printf "%-17s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done' \
+aws-status: ## AWS: robot, NATS, VictoriaMetrics, monitoring, ZeroTier and the dev bootstrap on er-pool (via SSM)
+	@$(AWS_SSM) 'for u in gorai-pool nats-server victoriametrics node_exporter vmalert alertmanager zerotier-one er-dev-bootstrap; do printf "%-17s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done' \
 		'zerotier-cli listnetworks | tail -n +2'
 	@b=$(POOL_BUCKET); echo "published release: $$($(AWS_POOL) s3 cp --quiet s3://$$b/release/VERSION - 2>/dev/null || echo none)"; \
 	$(AWS_POOL) s3 ls s3://$$b/release/ | sed 's/^/  /'
+
+# Alertmanager's view on er-pool: what is firing now (Watchdog always is) and any silences.
+aws-alerts: ## AWS: list firing alerts and silences on er-pool (via SSM)
+	@$(AWS_SSM) 'amtool --alertmanager.url=http://127.0.0.1:9093 alert query --active' \
+		'echo; echo silences:; amtool --alertmanager.url=http://127.0.0.1:9093 silence query'
+
+# A fake warning that resolves after 5 minutes: proves Pushover / ntfy delivery.
+aws-test-alert: ## AWS: send a test alert through er-pool's Alertmanager (resolves in 5m)
+	@$(AWS_SSM) 'amtool --alertmanager.url=http://127.0.0.1:9093 alert add TestAlert severity=warning host=$$(hostname) --annotation=summary="test alert from make aws-test-alert: delivery works" --end=$$(date -u -d +5min +%Y-%m-%dT%H:%M:%SZ)' \
+		'echo "sent; check your phone"'
 
 clean: ## Remove build output
 	rm -rf bin/

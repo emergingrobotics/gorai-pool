@@ -46,5 +46,6 @@ import (
 )
 
 func main() {
+	serveMetrics()
 	gorai.Run()
 }

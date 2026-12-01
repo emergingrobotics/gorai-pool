@@ -38,6 +38,15 @@ export GORAI_POOL_CPU=arm64
 # Put it on the real data partition, not an SD card or overlayfs root.
 export GORAI_POOL_DATA_DIR=/data/gorai-pool
 
+# Alert delivery (Alertmanager on the pool host; README "Monitoring and alerts").
+# Any combination; none = alerts only show in vmui. make aws-env + aws-install to apply.
+#export ALERT_PUSHOVER_USER_KEY=
+#export ALERT_PUSHOVER_TOKEN=
+#export ALERT_NTFY_URL=https://ntfy.sh/<long-random-topic>
+#export ALERT_NTFY_TOKEN=
+# Dead man's switch: pinged every minute while alerting works (healthchecks.io etc.).
+#export ALERT_HEARTBEAT_URL=
+
 # AWS host er-pool (er/aws/servers/terraform pool.tf): make aws-env / aws-publish / aws-install / aws-start / aws-stop / aws-status.
 # Defaults shown; POOL_RELEASE_BUCKET defaults to er-gorai-pool-<account>.
 #export POOL_AWS_PROFILE=herlein-main-2025

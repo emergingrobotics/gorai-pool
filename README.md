@@ -24,9 +24,10 @@ Disclaimer: This works for me — that's the entire guarantee. Built with AI in 
 
 ## Quick start: the pool host
 
-The robot runs on the pool host (nano1) as three systemd services: NATS (JetStream),
-VictoriaMetrics (2-year retention) and the robot. All three start at boot and restart if
-they exit. No Docker. Details: [Running on the pool host](#running-on-the-pool-host-systemd).
+The robot runs on the pool host (er-pool) as systemd services: NATS (JetStream),
+VictoriaMetrics (2-year retention), the robot, and monitoring (node_exporter, vmalert,
+Alertmanager; see [Monitoring and alerts](#monitoring-and-alerts)). All start at boot and
+restart whenever they exit. No Docker. Details: [Running on the pool host](#running-on-the-pool-host-systemd).
 
 ```bash
 cp .envrc.example .envrc     # logins + GORAI_POOL_HOST / _CPU / _DATA_DIR (.envrc is gitignored)
@@ -88,7 +89,9 @@ make aws-install   # er-pool installs the published release + logins (via SSM). 
                    # if the release changed it.
 make aws-start     # enable + start the robot: from now on it drives the pump
 make aws-stop      # stop + disable it (stays off across reboots and later installs)
-make aws-status    # robot, NATS, VictoriaMetrics, ZeroTier, dev bootstrap; the published release
+make aws-status    # robot, NATS, VictoriaMetrics, monitoring, ZeroTier, dev bootstrap; the release
+make aws-alerts    # what is firing (Watchdog always is) and the silences
+make aws-test-alert  # a test warning through Alertmanager: proves delivery to your phone
 make watch HOST=er-pool   # over ZeroTier (NATS 4222 is never public)
 ```
 
@@ -257,7 +260,7 @@ lists (a range may cross midnight; the two kinds must not overlap):
 
 | Window | `robot.json` | What the thermostat does |
 |---|---|---|
-| Swimming | `swim_windows` (`12:00-17:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`TemperatureUp`, a manual program, so it runs until stopped). The PTT stop above ends the run. A run it started is stopped when the window ends. |
+| Swimming | `swim_windows` (`12:00-17:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`TemperatureUp`, a manual program, so it runs until stopped). The PTT stop above ends the run. A run it started is stopped when the window ends, even across a robot restart (saved in KV as `heat_run`; a run replaced by another program is no longer its own). |
 | Never swimming | `no_swim_windows` (`21:00-09:00`) | Never starts the pump. Stops any running program (Pentair schedules included), whatever the temperature, once the day's filtration is met. |
 | Neither | | Only the PTT stop. |
 
@@ -396,15 +399,19 @@ samples, but a robot restart during an outage loses what was pending.
 ## Running on the pool host (systemd)
 
 The host that drives the equipment (nano1, or any Linux amd64/arm64 box with systemd)
-runs three services, all enabled at boot and restarted if they exit:
+runs these services, all enabled at boot and restarted whenever they exit
+(`Restart=always`, no retry limit):
 
 | Unit | What | Where |
 |---|---|---|
 | `nats-server` | NATS 2.12.15, JetStream, `:4222` (monitor `127.0.0.1:8222`) | data in `$DATA_DIR/nats` |
-| `victoriametrics` | VictoriaMetrics 1.110.0, `:8428`, 2y retention | data in `$DATA_DIR/vm` |
-| `gorai-pool` | the robot: `/opt/gorai-pool/gorai-pool run /opt/gorai-pool/robot.json` | Pentair session in `$DATA_DIR/pentair` |
+| `victoriametrics` | VictoriaMetrics 1.110.0, `:8428`, 2y retention; scrapes the targets below | data in `$DATA_DIR/vm` |
+| `gorai-pool` | the robot: `/opt/gorai-pool/gorai-pool run /opt/gorai-pool/robot.json`, `/metrics` on `127.0.0.1:9101` | Pentair session in `$DATA_DIR/pentair` |
+| `node_exporter` | 1.9.1, host and systemd unit metrics, `127.0.0.1:9100` | |
+| `vmalert` | 1.110.0, evaluates `/etc/gorai-pool/alerts.yml`, `127.0.0.1:8880` | alert state in VictoriaMetrics |
+| `alertmanager` | 0.28.1, delivers alerts, `127.0.0.1:9093` | `/etc/alertmanager`, `$DATA_DIR/alertmanager` |
 
-All three run as the `gorai` system user. The logins are in `/etc/gorai-pool/env`
+All run as the `gorai` system user. The logins are in `/etc/gorai-pool/env`
 (root:gorai, 0640), taken from the `PENTAIR_*` and `AQUATEMP_*` lines of `.envrc`.
 Stopping the robot gives a running sample 3 minutes to finish (`TimeoutStopSec`).
 
@@ -430,7 +437,10 @@ make swim-today HOST=nano1 W=12:00-14:00   # watch, sample-now and swim-today al
 and `scripts/install-services.sh` to a private temp directory on the host. It runs the
 script there under sudo and deletes the directory afterwards. The script:
 
-- installs the checksum-verified NATS and VictoriaMetrics release binaries;
+- installs the checksum-verified NATS, VictoriaMetrics, vmalert, node_exporter and
+  Alertmanager release binaries;
+- installs `alerts.yml` (checked with `vmalert -dryRun`) and builds the Alertmanager config
+  from the `ALERT_*` lines of `.envrc` (checked with `amtool check-config`);
 - installs the robot under `/opt/gorai-pool`, owned by your ssh user. A sudoers drop-in
   lets that user start, stop and restart `gorai-pool` without a password, and it is
   added to `systemd-journal`. That is what lets `make deploy` work without a password;
@@ -443,6 +453,61 @@ It is safe to re-run: it restarts only what changed. Its settings are listed at 
 itself: `sudo ROBOT_BIN=... ROBOT_CONFIG=... ROBOT_ENV=... ./install-services.sh`.
 Make sure no other robot (another host, or a local `make stack-up`) is running against
 the same pump and heat pump.
+
+## Monitoring and alerts
+
+Everything ends up in the same VictoriaMetrics:
+
+- **Pool readings**: the recorder (pump, heat pump, sampler, thermostat, its own `gorai_recorder_*`).
+- **Scraped every 30s** (`/etc/victoriametrics/scrape.yml`): node_exporter (`node_*`: disk,
+  memory, CPU, clock; `node_systemd_unit_state` and restart counts for the stack's units), the
+  robot's Go runtime and process metrics (`go_*`, `process_*`, job `gorai-pool`),
+  VictoriaMetrics, vmalert and Alertmanager themselves. `up{job=...}` says whether each was reached.
+
+**vmalert** evaluates [`alerts.yml`](alerts.yml) every 30s and writes alert state back
+(`ALERTS`); vmui's **Alerts** tab shows it. Robot alerts only fire while `gorai-pool` is
+active, so `make aws-stop` does not page; a crash loop or failed unit does.
+
+| Alert | Severity | When |
+|---|---|---|
+| `RobotHung` | critical | robot active but nothing recorded for 5m (covers a hang that systemd cannot see) |
+| `UnitCrashLooping` / `UnitFailed` | critical | a stack unit restarted >2 times in 30m / is failed |
+| `ServiceDown` | critical | NATS, VictoriaMetrics, vmalert, Alertmanager or ZeroTier not running for 2m |
+| `PumpOffline` / `PumpAlarm` | critical | pump offline in Pentair Home 15m / reports an alarm |
+| `HeatPumpFault` | critical | heat pump reports a fault |
+| `EquipmentReadingsMissing` | critical | robot active but no pump or heat pump readings for 15m |
+| `DiskAlmostFull` | critical | `/` or `/data` under 5% free |
+| `HeatPumpOffline` | warning | heat pump offline in Aqua Temp 15m |
+| `SamplesFailing` | warning | no successful pool sample in 2.5h |
+| `PumpRunningInNoSwimWindow` | warning | pump ran 30m in the no-swim window after filtration was met |
+| `PoolOverTarget` | warning | pump still running 30m with the pool >1 °C over target |
+| `RecorderErrors` | warning | recorder write, drop or decode errors |
+| `ScrapeTargetDown`, `DiskFilling`, `MemoryLow`, `ClockNotSynced` | warning | the host |
+| `Watchdog` | none | always firing: the dead man's switch below |
+
+**Alertmanager** delivers them, configured from `.envrc` (any combination; `make aws-env`
+then `make aws-install` on er-pool, `make install-services` elsewhere):
+
+```bash
+export ALERT_PUSHOVER_USER_KEY=...   # Pushover: your user key
+export ALERT_PUSHOVER_TOKEN=...      #   + an application's API token (pushover.net/apps/build)
+export ALERT_NTFY_URL=https://ntfy.sh/<long-random-topic>   # ntfy topic (the name is the secret)
+export ALERT_NTFY_TOKEN=tk_...       #   optional, for a protected topic / own server
+export ALERT_HEARTBEAT_URL=https://hc-ping.com/<uuid>       # dead man's switch
+```
+
+Critical alerts go to Pushover at high priority; repeats every 4h while firing; resolved
+messages too. Secrets live in `/etc/alertmanager/secrets` (root:gorai, 0640), never in the
+config. With no delivery set, alerts are only visible in vmui.
+
+The `Watchdog` alert is POSTed to `ALERT_HEARTBEAT_URL` every minute. Configure that check
+(healthchecks.io: period 1 min, grace 5 min) to notify you when the pings stop: it is the
+only way to hear that the host, vmalert or Alertmanager itself is down.
+
+Change rules in `alerts.yml`, `make alerts-check`, commit, then `make aws-publish aws-install`.
+Silence something for a while on the host:
+`amtool --alertmanager.url=http://127.0.0.1:9093 silence add alertname=PumpOffline -d 2h -c "pump serviced"`.
+The UIs listen on 127.0.0.1 only: `ssh -L 9093:localhost:9093 er-pool` for Alertmanager.
 
 `make build-cross` (or `make build-arm64`) only builds `bin/gorai-pool-linux-$GORAI_POOL_CPU`,
 to run the robot by hand elsewhere: `./gorai-pool-linux-arm64 run robot.json` with

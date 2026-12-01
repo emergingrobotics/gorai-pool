@@ -16,10 +16,14 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
 - `docs/heating.md` — pool volume, heat-output PromQL, time-to-target method. Update the observed
   figures there when new heating data changes them.
 - `scripts/install-services.sh` — the pool host's stack as systemd units (`nats-server`,
-  `victoriametrics`, `gorai-pool`); `make install-services` runs it over ssh+sudo, `make deploy`
+  `victoriametrics`, `gorai-pool`, plus `node_exporter`, `vmalert`, `alertmanager`; all
+  `Restart=always`); `make install-services` runs it over ssh+sudo, `make deploy`
   updates `/opt/gorai-pool` and restarts the robot without a password. No Docker on the
   pool host: `compose.yaml`, `Dockerfile` and the `stack-*`/`nats-up`/`vm-up` targets are for local
   testing only. Only one robot may drive the pump at a time.
+- `alerts.yml` — vmalert rules (shipped by `make aws-publish`). Alert on metric names the
+  recorder/scrapes really produce; `make alerts-check`. Delivery comes from `ALERT_*` in `.envrc`.
+- `metrics.go` — the robot's own `/metrics` (Go runtime/process) on `METRICS_LISTEN`.
 - `internal/tick/` — wall-clock-aligned ticking shared by clock and weather.
 - `internal/natstest/` — in-process NATS server and collectors for tests.
 - `services/sampler/` — `sampler/pool`: hourly sample. Controls real equipment (pump program, heat

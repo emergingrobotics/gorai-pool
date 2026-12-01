@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Install the pool robot's whole stack as systemd services on the host that runs
-# it: NATS (JetStream), VictoriaMetrics and the robot itself (gorai-pool). All
-# three are enabled, so they come back after a reboot. Run it ON that host, as
-# root:
+# it: NATS (JetStream), VictoriaMetrics, the robot itself (gorai-pool) and the
+# monitoring around them: node_exporter (host metrics), vmalert (evaluates
+# alerts.yml) and Alertmanager (delivers alerts). VictoriaMetrics scrapes
+# node_exporter, itself, vmalert, Alertmanager and the robot's /metrics. All are
+# enabled and restart on any exit, so they come back after a crash or reboot.
+# Run it ON that host, as root:
 #
 #   sudo ROBOT_BIN=./gorai-pool ROBOT_CONFIG=./robot.json ROBOT_ENV=./.envrc ./install-services.sh
 #
@@ -11,7 +14,7 @@
 # GORAI_POOL_HOST and runs it there under sudo. After that, `make deploy`
 # updates the robot without a password.
 #
-# NATS and VictoriaMetrics are the official GitHub release binaries,
+# Every binary is the official GitHub release,
 # checksum-verified, for linux amd64 or arm64. Safe to re-run: it upgrades or
 # downgrades to the pinned versions, rewrites config and units, and restarts only
 # what changed. Data is never deleted.
@@ -23,7 +26,9 @@
 #
 # Settings (environment variables; defaults match robot.json):
 #   NATS_VERSION       2.12.15
-#   VM_VERSION         1.110.0
+#   VM_VERSION         1.110.0               (also vmalert)
+#   NODE_EXPORTER_VERSION 1.9.1
+#   ALERTMANAGER_VERSION  0.28.1
 #   DATA_DIR           /var/lib/gorai-pool   (nats/, vm/ and pentair/ go under it;
 #                                             put it on NVMe/eMMC, not an SD card)
 #   NATS_LISTEN        0.0.0.0               (client address; 127.0.0.1 = this host only)
@@ -32,6 +37,8 @@
 #   VM_LISTEN          0.0.0.0               (vmui and the import API)
 #   VM_PORT            8428
 #   VM_RETENTION       2y
+#   NODE_EXPORTER_PORT 9100, VMALERT_PORT 8880, ALERTMANAGER_PORT 9093,
+#   ROBOT_METRICS_PORT 9101                  (all bound to 127.0.0.1)
 #   SERVICE_USER       gorai                 (system user all three run as)
 #   DEPLOY_USER        $SUDO_USER            (owns /opt/gorai-pool, may restart
 #                                             gorai-pool via sudo without a password,
@@ -39,15 +46,26 @@
 #   ROBOT_BIN          (unset)               robot binary to install as /opt/gorai-pool/gorai-pool
 #   ROBOT_CONFIG       (unset)               robot.json to install as /opt/gorai-pool/robot.json
 #   ROBOT_ENV          (unset)               .envrc-style file; its PENTAIR_* and AQUATEMP_*
-#                                             lines become /etc/gorai-pool/env (unset: keep it)
+#                                             lines become /etc/gorai-pool/env, its ALERT_*
+#                                             lines the Alertmanager config (unset: keep both)
+#   ALERT_RULES        alerts.yml next to ROBOT_CONFIG, if there
+#                                            vmalert rules to install as /etc/gorai-pool/alerts.yml
+#                                            (unset and none installed: vmalert is not started)
 #   PENTAIR_TOKENS     ~DEPLOY_USER/.config/pentair/tokens.json
 #                                            seeds the robot's Pentair session if it has none
 #   ROBOT_START        1                     1 = enable and start the robot; 0 = never change
 #                                             whether it is enabled or running (it is only
 #                                             restarted if already running and something changed)
 #
+# Alert delivery (ROBOT_ENV lines; any combination, none = alerts are only
+# visible in vmui's Alerts tab and Alertmanager's UI):
+#   ALERT_PUSHOVER_USER_KEY + ALERT_PUSHOVER_TOKEN   Pushover user key + application token
+#   ALERT_NTFY_URL [+ ALERT_NTFY_TOKEN]              ntfy topic URL (https://ntfy.sh/<secret topic>)
+#   ALERT_HEARTBEAT_URL                              dead man's switch (healthchecks.io ping URL):
+#                                                    the always-firing Watchdog alert is POSTed every minute
+#
 # The robot can run only once its binary, robot.json and env file are in place;
-# until then NATS and VictoriaMetrics run on their own.
+# until then the rest runs on its own.
 
 set -euo pipefail
 
@@ -60,12 +78,22 @@ NATS_MONITOR_PORT=${NATS_MONITOR_PORT:-8222}
 VM_LISTEN=${VM_LISTEN:-0.0.0.0}
 VM_PORT=${VM_PORT:-8428}
 VM_RETENTION=${VM_RETENTION:-2y}
+NODE_EXPORTER_VERSION=${NODE_EXPORTER_VERSION:-1.9.1}
+ALERTMANAGER_VERSION=${ALERTMANAGER_VERSION:-0.28.1}
+NODE_EXPORTER_PORT=${NODE_EXPORTER_PORT:-9100}
+VMALERT_PORT=${VMALERT_PORT:-8880}
+ALERTMANAGER_PORT=${ALERTMANAGER_PORT:-9093}
+ROBOT_METRICS_PORT=${ROBOT_METRICS_PORT:-9101}
 SERVICE_USER=${SERVICE_USER:-gorai}
 DEPLOY_USER=${DEPLOY_USER:-${SUDO_USER:-}}
 ROBOT_BIN=${ROBOT_BIN:-}
 ROBOT_CONFIG=${ROBOT_CONFIG:-}
 ROBOT_ENV=${ROBOT_ENV:-}
 ROBOT_START=${ROBOT_START:-1}
+ALERT_RULES=${ALERT_RULES:-}
+if [ -z "$ALERT_RULES" ] && [ -n "$ROBOT_CONFIG" ] && [ -f "$(dirname "$ROBOT_CONFIG")/alerts.yml" ]; then
+	ALERT_RULES="$(dirname "$ROBOT_CONFIG")/alerts.yml"
+fi
 [ "$DEPLOY_USER" = root ] && DEPLOY_USER=
 if [ -z "${PENTAIR_TOKENS:-}" ] && [ -n "$DEPLOY_USER" ]; then
 	PENTAIR_TOKENS="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)/.config/pentair/tokens.json"
@@ -77,6 +105,9 @@ UNIT_DIR=/etc/systemd/system
 ROBOT_DIR=/opt/gorai-pool
 ROBOT_ENV_FILE=/etc/gorai-pool/env
 SUDOERS_FILE=/etc/sudoers.d/gorai-pool
+VM_SCRAPE_CONF=/etc/victoriametrics/scrape.yml
+ALERT_RULES_FILE=/etc/gorai-pool/alerts.yml
+AM_DIR=/etc/alertmanager
 
 log() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -84,7 +115,7 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo $0)"
 command -v systemctl >/dev/null || die "systemd is required"
 [ -z "$DEPLOY_USER" ] || id "$DEPLOY_USER" >/dev/null 2>&1 || die "DEPLOY_USER $DEPLOY_USER does not exist"
-for f in "$ROBOT_BIN" "$ROBOT_CONFIG" "$ROBOT_ENV"; do
+for f in "$ROBOT_BIN" "$ROBOT_CONFIG" "$ROBOT_ENV" "$ALERT_RULES"; do
 	[ -z "$f" ] || [ -f "$f" ] || die "no such file: $f"
 done
 for c in curl tar sha256sum install; do
@@ -117,6 +148,63 @@ install_if_changed() {
 	return 0
 }
 
+# install_release NAME WANT HAVE BASE_URL TARBALL SUMS MEMBER...: unless HAVE is
+# WANT, download TARBALL, check it against the SUMS file and install each MEMBER
+# (a path in the tarball) as $BIN_DIR/<its basename>. Returns 0 if it installed.
+install_release() {
+	local name=$1 want=$2 have=$3 base=$4 tgz=$5 sums=$6
+	shift 6
+	if [ "$have" = "$want" ]; then
+		log "$name $want already installed"
+		return 1
+	fi
+	log "installing $name $want (have: ${have:-none})"
+	fetch "$base/$tgz" "$tgz"
+	fetch "$base/$sums" "$name.sums"
+	verify "$tgz" "$name.sums"
+	tar -xzf "$WORK/$tgz" -C "$WORK" "$@"
+	for m in "$@"; do install -m 0755 "$WORK/$m" "$BIN_DIR/$(basename "$m")"; done
+}
+
+# version_of BINARY FLAG: the first x.y.z in BINARY's version output ("" if none).
+version_of() {
+	[ -x "$1" ] || return 0
+	"$1" "$2" 2>&1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true
+}
+
+# simple_unit DESCRIPTION EXECSTART [READWRITEPATH]: a hardened unit running as
+# SERVICE_USER that restarts on any exit, forever (and waits for READWRITEPATH
+# to be mounted, e.g. a data volume).
+simple_unit() {
+	cat <<EOF
+# Managed by gorai-pool scripts/install-services.sh; edits are overwritten.
+[Unit]
+Description=$1
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+${3:+RequiresMountsFor=$3}
+
+[Service]
+Type=simple
+User=$SERVICE_USER
+Group=$SERVICE_USER
+ExecStart=$2
+ExecReload=/bin/kill -HUP \$MAINPID
+TimeoutStopSec=30
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+${3:+ReadWritePaths=$3}
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
 # port_free PORT SERVICE: fail if PORT is held by something other than SERVICE.
 port_free() {
 	systemctl is-active --quiet "$2" && return 0
@@ -133,8 +221,9 @@ if ! id "$SERVICE_USER" >/dev/null 2>&1; then
 	log "creating system user $SERVICE_USER"
 	useradd --system --no-create-home --home-dir "$DATA_DIR" --shell /usr/sbin/nologin "$SERVICE_USER"
 fi
-install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR" "$DATA_DIR/nats" "$DATA_DIR/vm" "$DATA_DIR/pentair"
-install -d -m 0755 /etc/nats
+install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR" "$DATA_DIR/nats" "$DATA_DIR/vm" "$DATA_DIR/pentair" "$DATA_DIR/alertmanager"
+install -d -m 0755 /etc/nats /etc/victoriametrics
+install -d -m 0750 -g "$SERVICE_USER" "$AM_DIR" "$AM_DIR/secrets"
 install -d -m 0750 -g "$SERVICE_USER" /etc/gorai-pool
 install -d -m 0755 -o "${DEPLOY_USER:-root}" -g "${DEPLOY_USER:-root}" "$ROBOT_DIR"
 
@@ -172,6 +261,8 @@ cat >"$WORK/nats-server.service" <<EOF
 # Managed by gorai-pool scripts/install-services.sh; edits are overwritten.
 [Unit]
 Description=NATS server (JetStream) for gorai-pool
+# Like the robot: restart on any exit, retry forever.
+StartLimitIntervalSec=0
 After=network-online.target
 Wants=network-online.target
 
@@ -184,8 +275,8 @@ ExecReload=/bin/kill -HUP \$MAINPID
 # lame duck mode: drain clients before exiting
 KillSignal=SIGUSR2
 TimeoutStopSec=60
-Restart=on-failure
-RestartSec=5
+Restart=always
+RestartSec=10
 LimitNOFILE=65536
 NoNewPrivileges=true
 ProtectSystem=full
@@ -219,6 +310,8 @@ cat >"$WORK/victoriametrics.service" <<EOF
 # Managed by gorai-pool scripts/install-services.sh; edits are overwritten.
 [Unit]
 Description=VictoriaMetrics for gorai-pool
+# Like the robot: restart on any exit, retry forever.
+StartLimitIntervalSec=0
 After=network-online.target
 Wants=network-online.target
 
@@ -226,10 +319,10 @@ Wants=network-online.target
 Type=simple
 User=$SERVICE_USER
 Group=$SERVICE_USER
-ExecStart=$BIN_DIR/victoria-metrics -storageDataPath=$DATA_DIR/vm -retentionPeriod=$VM_RETENTION -httpListenAddr=$VM_LISTEN:$VM_PORT
+ExecStart=$BIN_DIR/victoria-metrics -storageDataPath=$DATA_DIR/vm -retentionPeriod=$VM_RETENTION -httpListenAddr=$VM_LISTEN:$VM_PORT -promscrape.config=$VM_SCRAPE_CONF -vmalert.proxyURL=http://127.0.0.1:$VMALERT_PORT
 TimeoutStopSec=60
-Restart=on-failure
-RestartSec=5
+Restart=always
+RestartSec=10
 LimitNOFILE=65536
 NoNewPrivileges=true
 ProtectSystem=full
@@ -241,6 +334,174 @@ ReadWritePaths=$DATA_DIR/vm
 WantedBy=multi-user.target
 EOF
 install_if_changed "$WORK/victoriametrics.service" "$UNIT_DIR/victoriametrics.service" 0644 && CHANGED[victoriametrics]=1
+
+# What VictoriaMetrics scrapes. A target that is not running (the robot after
+# aws-stop) is just "up 0"; the alerts take that into account.
+cat >"$WORK/scrape.yml" <<EOF
+# Managed by gorai-pool scripts/install-services.sh; edits are overwritten.
+global:
+  scrape_interval: 30s
+scrape_configs:
+  - job_name: victoriametrics
+    static_configs: [{ targets: ["127.0.0.1:$VM_PORT"], labels: { host: "$(hostname)" } }]
+  - job_name: node
+    static_configs: [{ targets: ["127.0.0.1:$NODE_EXPORTER_PORT"], labels: { host: "$(hostname)" } }]
+  - job_name: vmalert
+    static_configs: [{ targets: ["127.0.0.1:$VMALERT_PORT"], labels: { host: "$(hostname)" } }]
+  - job_name: alertmanager
+    static_configs: [{ targets: ["127.0.0.1:$ALERTMANAGER_PORT"], labels: { host: "$(hostname)" } }]
+  - job_name: gorai-pool
+    static_configs: [{ targets: ["127.0.0.1:$ROBOT_METRICS_PORT"], labels: { host: "$(hostname)" } }]
+EOF
+install_if_changed "$WORK/scrape.yml" "$VM_SCRAPE_CONF" 0644 && CHANGED[victoriametrics]=1
+
+# --- node_exporter -----------------------------------------------------------------
+
+install_release node_exporter "$NODE_EXPORTER_VERSION" "$(version_of "$BIN_DIR/node_exporter" --version)" \
+	"https://github.com/prometheus/node_exporter/releases/download/v$NODE_EXPORTER_VERSION" \
+	"node_exporter-$NODE_EXPORTER_VERSION.linux-$ARCH.tar.gz" sha256sums.txt \
+	"node_exporter-$NODE_EXPORTER_VERSION.linux-$ARCH/node_exporter" && CHANGED[node_exporter]=1
+
+# The systemd collector reports the state and restart count of the stack's units
+# ([.] not \. : systemd would eat the backslash).
+simple_unit "node_exporter: host metrics for gorai-pool" \
+	"$BIN_DIR/node_exporter --web.listen-address=127.0.0.1:$NODE_EXPORTER_PORT --collector.systemd --collector.systemd.enable-restarts-metrics --collector.systemd.unit-include=(gorai-pool|nats-server|victoriametrics|vmalert|alertmanager|node_exporter|zerotier-one|ssh)[.]service" \
+	>"$WORK/node_exporter.service"
+install_if_changed "$WORK/node_exporter.service" "$UNIT_DIR/node_exporter.service" 0644 && CHANGED[node_exporter]=1
+
+# --- Alertmanager --------------------------------------------------------------------
+
+install_release alertmanager "$ALERTMANAGER_VERSION" "$(version_of "$BIN_DIR/alertmanager" --version)" \
+	"https://github.com/prometheus/alertmanager/releases/download/v$ALERTMANAGER_VERSION" \
+	"alertmanager-$ALERTMANAGER_VERSION.linux-$ARCH.tar.gz" sha256sums.txt \
+	"alertmanager-$ALERTMANAGER_VERSION.linux-$ARCH/alertmanager" \
+	"alertmanager-$ALERTMANAGER_VERSION.linux-$ARCH/amtool" && CHANGED[alertmanager]=1
+
+# Delivery comes from the ALERT_* lines of ROBOT_ENV; secrets go in files under
+# $AM_DIR/secrets (root:SERVICE_USER 0640), never in the config itself.
+if [ -n "$ROBOT_ENV" ]; then
+	# envval NAME: NAME's value in ROBOT_ENV, quotes stripped ("" if unset).
+	envval() {
+		sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$1=(.*)$/\2/p" "$ROBOT_ENV" | tail -1 |
+			sed -E "s/^[\"']//; s/[\"']\$//"
+	}
+	# secret NAME VALUE: install VALUE as $AM_DIR/secrets/NAME, or remove it if empty.
+	secret() {
+		if [ -z "$2" ]; then
+			[ ! -e "$AM_DIR/secrets/$1" ] || { rm -f "$AM_DIR/secrets/$1"; CHANGED[alertmanager]=1; }
+			return
+		fi
+		printf '%s' "$2" >"$WORK/secret"
+		install_if_changed "$WORK/secret" "$AM_DIR/secrets/$1" 0640 && CHANGED[alertmanager]=1
+		chown "root:$SERVICE_USER" "$AM_DIR/secrets/$1"
+	}
+	po_user=$(envval ALERT_PUSHOVER_USER_KEY)
+	po_token=$(envval ALERT_PUSHOVER_TOKEN)
+	ntfy_url=$(envval ALERT_NTFY_URL)
+	ntfy_token=$(envval ALERT_NTFY_TOKEN)
+	heartbeat=$(envval ALERT_HEARTBEAT_URL)
+	[ -z "$po_user$po_token" ] || [ -n "$po_user" -a -n "$po_token" ] ||
+		die "set both ALERT_PUSHOVER_USER_KEY and ALERT_PUSHOVER_TOKEN, or neither"
+	[ -z "$ntfy_token" ] || [ -n "$ntfy_url" ] || die "ALERT_NTFY_TOKEN without ALERT_NTFY_URL"
+	# ntfy's built-in "alertmanager" template turns the webhook JSON into a readable message.
+	[ -z "$ntfy_url" ] || case "$ntfy_url" in *\?*) ntfy_url="$ntfy_url&template=alertmanager" ;; *) ntfy_url="$ntfy_url?template=alertmanager" ;; esac
+	secret pushover_user_key "$po_user"
+	secret pushover_token "$po_token"
+	secret ntfy_url "$ntfy_url"
+	secret ntfy_token "$ntfy_token"
+	secret heartbeat_url "$heartbeat"
+
+	{
+		cat <<EOF
+# Managed by gorai-pool scripts/install-services.sh (from the ALERT_* lines of
+# ROBOT_ENV); edits are overwritten.
+route:
+  receiver: notify
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: ['alertname="Watchdog"']
+      receiver: heartbeat
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m
+receivers:
+  - name: notify
+EOF
+		if [ -n "$po_user" ]; then
+			cat <<EOF
+    pushover_configs:
+      - user_key_file: $AM_DIR/secrets/pushover_user_key
+        token_file: $AM_DIR/secrets/pushover_token
+        # critical: high priority (sounds in quiet hours); resolved: quiet.
+        priority: '{{ if eq .Status "firing" }}{{ if eq .CommonLabels.severity "critical" }}1{{ else }}0{{ end }}{{ else }}-1{{ end }}'
+        title: '{{ if eq .Status "firing" }}{{ .CommonLabels.severity | toUpper }}{{ else }}RESOLVED{{ end }}: {{ .CommonLabels.alertname }} ({{ .CommonLabels.host }})'
+        message: '{{ range .Alerts }}{{ .Annotations.summary }}{{ "\n" }}{{ end }}'
+EOF
+		fi
+		if [ -n "$ntfy_url" ]; then
+			echo "    webhook_configs:"
+			echo "      - url_file: $AM_DIR/secrets/ntfy_url"
+			[ -z "$ntfy_token" ] || cat <<EOF
+        http_config:
+          authorization:
+            credentials_file: $AM_DIR/secrets/ntfy_token
+EOF
+		fi
+		echo "  - name: heartbeat"
+		if [ -n "$heartbeat" ]; then
+			cat <<EOF
+    webhook_configs:
+      - url_file: $AM_DIR/secrets/heartbeat_url
+        send_resolved: false
+EOF
+		fi
+	} >"$WORK/alertmanager.yml"
+	"$BIN_DIR/amtool" check-config "$WORK/alertmanager.yml" >"$WORK/amtool.out" 2>&1 ||
+		{ cat "$WORK/amtool.out" >&2; die "generated Alertmanager config is invalid"; }
+	install_if_changed "$WORK/alertmanager.yml" "$AM_DIR/alertmanager.yml" 0640 && CHANGED[alertmanager]=1
+	chown "root:$SERVICE_USER" "$AM_DIR/alertmanager.yml"
+	[ -n "$po_user$ntfy_url" ] || log "no ALERT_PUSHOVER_* / ALERT_NTFY_URL: alerts are not delivered anywhere (vmui Alerts tab only)"
+	[ -n "$heartbeat" ] || log "no ALERT_HEARTBEAT_URL: nothing outside this host notices if it dies"
+fi
+if [ ! -f "$AM_DIR/alertmanager.yml" ]; then
+	# First install without ROBOT_ENV: deliver nowhere until there is one.
+	printf 'route:\n  receiver: none\nreceivers:\n  - name: none\n' >"$WORK/alertmanager.yml"
+	install -m 0640 -g "$SERVICE_USER" "$WORK/alertmanager.yml" "$AM_DIR/alertmanager.yml"
+	CHANGED[alertmanager]=1
+fi
+
+# No clustering (one host): --cluster.listen-address= keeps port 9094 closed.
+simple_unit "Alertmanager for gorai-pool" \
+	"$BIN_DIR/alertmanager --config.file=$AM_DIR/alertmanager.yml --storage.path=$DATA_DIR/alertmanager --web.listen-address=127.0.0.1:$ALERTMANAGER_PORT --cluster.listen-address=" \
+	"$DATA_DIR/alertmanager" >"$WORK/alertmanager.service"
+install_if_changed "$WORK/alertmanager.service" "$UNIT_DIR/alertmanager.service" 0644 && CHANGED[alertmanager]=1
+
+# --- vmalert -------------------------------------------------------------------------
+
+have=$("$BIN_DIR/vmalert" -version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 | tr -d v || true)
+install_release vmalert "$VM_VERSION" "$have" \
+	"https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/v$VM_VERSION" \
+	"vmutils-linux-$ARCH-v$VM_VERSION.tar.gz" "vmutils-linux-$ARCH-v${VM_VERSION}_checksums.txt" \
+	vmalert-prod && { mv "$BIN_DIR/vmalert-prod" "$BIN_DIR/vmalert"; CHANGED[vmalert]=1; }
+
+if [ -n "$ALERT_RULES" ]; then
+	"$BIN_DIR/vmalert" -dryRun -rule="$ALERT_RULES" >"$WORK/vmalert.out" 2>&1 ||
+		{ cat "$WORK/vmalert.out" >&2; die "$ALERT_RULES is not a valid vmalert rules file"; }
+	install_if_changed "$ALERT_RULES" "$ALERT_RULES_FILE" 0644 && CHANGED[vmalert]=1
+fi
+VMALERT_READY=
+VMALERT_STATE="not started: no rules (ALERT_RULES)"
+[ -f "$ALERT_RULES_FILE" ] && { VMALERT_READY=1; VMALERT_STATE="rules: $ALERT_RULES_FILE"; } || log "no alert rules installed (ALERT_RULES): vmalert not started"
+
+# Alert state is written back to VictoriaMetrics (ALERTS, ALERTS_FOR_STATE) and
+# restored from it after a restart. host= labels every notification.
+simple_unit "vmalert: evaluates gorai-pool alert rules" \
+	"$BIN_DIR/vmalert -rule=$ALERT_RULES_FILE -datasource.url=http://127.0.0.1:$VM_PORT -remoteWrite.url=http://127.0.0.1:$VM_PORT -remoteRead.url=http://127.0.0.1:$VM_PORT -notifier.url=http://127.0.0.1:$ALERTMANAGER_PORT -external.label=host=$(hostname) -evaluationInterval=30s -httpListenAddr=127.0.0.1:$VMALERT_PORT" \
+	>"$WORK/vmalert.service"
+install_if_changed "$WORK/vmalert.service" "$UNIT_DIR/vmalert.service" 0644 && CHANGED[vmalert]=1
 
 # --- robot ----------------------------------------------------------------------
 
@@ -293,6 +554,7 @@ EnvironmentFile=$ROBOT_ENV_FILE
 Environment=NATS_URL=nats://localhost:$NATS_PORT
 Environment=VM_URL=http://localhost:$VM_PORT
 Environment=PENTAIR_TOKEN_FILE=$DATA_DIR/pentair/tokens.json
+Environment=METRICS_LISTEN=127.0.0.1:$ROBOT_METRICS_PORT
 # nats-server has no readiness notification: "started" comes ~1s before it
 # accepts clients, and the robot exits if it cannot connect. Wait for JetStream.
 ExecStartPre=/bin/sh -c 'for i in \$\$(seq 60); do curl -fsS -o /dev/null "http://127.0.0.1:$NATS_MONITOR_PORT/healthz?js-enabled-only=true" 2>/dev/null && exit 0; sleep 1; done; echo "NATS not ready after 60s" >&2; exit 1'
@@ -361,9 +623,14 @@ fi
 port_free "$NATS_PORT" nats-server
 port_free "$NATS_MONITOR_PORT" nats-server
 port_free "$VM_PORT" victoriametrics
+port_free "$NODE_EXPORTER_PORT" node_exporter
+port_free "$ALERTMANAGER_PORT" alertmanager
+port_free "$VMALERT_PORT" vmalert
 
 systemctl daemon-reload
-for svc in nats-server victoriametrics; do
+SERVICES=(nats-server victoriametrics node_exporter alertmanager)
+[ -z "$VMALERT_READY" ] || SERVICES+=(vmalert)
+for svc in "${SERVICES[@]}"; do
 	systemctl enable --quiet "$svc"
 	if [ -n "${CHANGED[$svc]:-}" ] || ! systemctl is-active --quiet "$svc"; then
 		log "(re)starting $svc"
@@ -384,6 +651,9 @@ wait_ok() {
 }
 wait_ok nats-server "http://127.0.0.1:$NATS_MONITOR_PORT/healthz?js-enabled-only=true"
 wait_ok victoriametrics "http://127.0.0.1:$VM_PORT/health"
+wait_ok node_exporter "http://127.0.0.1:$NODE_EXPORTER_PORT/metrics"
+wait_ok alertmanager "http://127.0.0.1:$ALERTMANAGER_PORT/-/ready"
+[ -z "$VMALERT_READY" ] || wait_ok vmalert "http://127.0.0.1:$VMALERT_PORT/health"
 
 # check_robot: fail loudly if the robot did not stay up after a (re)start.
 check_robot() {
@@ -428,7 +698,11 @@ Done.
   NATS monitor      http://127.0.0.1:$NATS_MONITOR_PORT
   VictoriaMetrics   http://localhost:$VM_PORT  (vmui: /vmui, data: $DATA_DIR/vm, retention $VM_RETENTION)
   Robot             $ROBOT_DIR/gorai-pool run $ROBOT_DIR/robot.json ($ROBOT_STATE)
+                    metrics http://127.0.0.1:$ROBOT_METRICS_PORT/metrics
+  node_exporter     http://127.0.0.1:$NODE_EXPORTER_PORT/metrics
+  Alertmanager      http://127.0.0.1:$ALERTMANAGER_PORT (delivery: $AM_DIR/alertmanager.yml)
+  vmalert           http://127.0.0.1:$VMALERT_PORT ($VMALERT_STATE; also vmui's Alerts tab)
 
-  systemctl status nats-server victoriametrics gorai-pool
+  systemctl status nats-server victoriametrics node_exporter alertmanager vmalert gorai-pool
   journalctl -u gorai-pool -f
 EOF
