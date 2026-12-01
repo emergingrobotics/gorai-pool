@@ -1,0 +1,39 @@
+# Installed by the gorai-pool package. Site settings (data directory, NATS and
+# VictoriaMetrics addresses) go in /etc/default/gorai-pool, logins in
+# /etc/gorai-pool/env, the robot's config in /etc/gorai-pool/robot.json.
+[Unit]
+Description=gorai-pool robot (pool pump, heat pump, sampler, thermostat, recorder)
+After=network-online.target nats-server.service victoriametrics.service
+Wants=network-online.target nats-server.service victoriametrics.service
+# Keep retrying forever: the cloud APIs or the network may be down at boot.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=gorai
+Group=gorai
+# Defaults; /etc/default/gorai-pool overrides them (EnvironmentFile wins over
+# Environment).
+Environment=NATS_URL=nats://localhost:4222
+Environment=VM_URL=http://localhost:8428
+Environment=NATS_HEALTH_URL=http://127.0.0.1:8222/healthz?js-enabled-only=true
+Environment=PENTAIR_TOKEN_FILE=/var/lib/gorai-pool/pentair/tokens.json
+EnvironmentFile=-/etc/default/gorai-pool
+EnvironmentFile=/etc/gorai-pool/env
+# nats-server has no readiness notification: "started" comes ~1s before it
+# accepts clients, and the robot exits if it cannot connect. Wait for JetStream.
+ExecStartPre=/bin/sh -c 'for i in $$(seq 60); do curl -fsS -o /dev/null "$$NATS_HEALTH_URL" 2>/dev/null && exit 0; sleep 1; done; echo "NATS not ready after 60s ($$NATS_HEALTH_URL)" >&2; exit 1'
+ExecStart=/usr/bin/gorai-pool run /etc/gorai-pool/robot.json
+# A stop mid-sample must leave time to stop the pump program and turn the heat
+# pump back on.
+KillSignal=SIGTERM
+TimeoutStopSec=180
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

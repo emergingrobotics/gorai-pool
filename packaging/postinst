@@ -1,0 +1,53 @@
+#!/bin/sh
+# gorai-pool postinst: service user, state directory, systemd.
+#
+# Only one robot may drive the pump, so the package is careful about running it:
+#   - a running robot is restarted on the new version (if it accepts robot.json);
+#   - a stopped robot stays stopped on an upgrade, and a disabled one stays disabled;
+#   - a first install enables and starts it, unless GORAI_POOL_NO_START=1 is in the
+#     environment (a standby host: install-services.sh ROBOT_START=0) or there
+#     are no logins yet (/etc/gorai-pool/env).
+set -e
+
+UNIT=gorai-pool.service
+CONFIG=/etc/gorai-pool/robot.json
+
+if [ "$1" = configure ]; then
+	if ! getent passwd gorai >/dev/null; then
+		useradd --system --no-create-home --home-dir /var/lib/gorai-pool --shell /usr/sbin/nologin gorai
+	fi
+	install -d -m 0750 -o gorai -g gorai /var/lib/gorai-pool /var/lib/gorai-pool/pentair
+
+	[ -d /run/systemd/system ] || exit 0
+
+	# A robot installed by the old install-services.sh was enabled through a
+	# link to its own unit, which preinst removed.
+	was_enabled=
+	[ -L /etc/systemd/system/multi-user.target.wants/$UNIT ] && was_enabled=1
+	systemctl daemon-reload || true
+
+	first=
+	[ -z "$2" ] && first=1
+	if [ -n "$was_enabled" ] || { [ -n "$first" ] && [ "${GORAI_POOL_NO_START:-0}" != 1 ]; }; then
+		systemctl enable $UNIT >/dev/null 2>&1 || true
+	fi
+
+	start=
+	if systemctl is-active --quiet $UNIT; then
+		start=restart
+	elif [ -n "$first" ] && [ "${GORAI_POOL_NO_START:-0}" != 1 ]; then
+		start=start
+	fi
+	[ -n "$start" ] || exit 0
+
+	if [ ! -f /etc/gorai-pool/env ]; then
+		echo "gorai-pool: not started: no /etc/gorai-pool/env (logins; see /usr/share/doc/gorai-pool/env.example)"
+	elif ! /usr/bin/gorai-pool validate $CONFIG >/dev/null 2>&1; then
+		/usr/bin/gorai-pool validate $CONFIG >&2 || true
+		echo "gorai-pool: not ${start}ed: $CONFIG is not valid for this version" >&2
+	else
+		echo "gorai-pool: ${start}ing (a running sample gets up to 3m to finish)"
+		systemctl $start $UNIT || true
+	fi
+fi
+exit 0

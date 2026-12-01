@@ -22,3 +22,6 @@ coverage.*
 
 .llm/
 vendor/
+
+# goreleaser output (make deb)
+/dist/

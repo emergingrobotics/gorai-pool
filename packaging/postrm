@@ -1,0 +1,8 @@
+#!/bin/sh
+# gorai-pool postrm. Data in /var/lib/gorai-pool (or DATA_DIR) and the logins
+# in /etc/gorai-pool/env are left alone, even on purge.
+set -e
+if [ -d /run/systemd/system ]; then
+	systemctl daemon-reload || true
+fi
+exit 0

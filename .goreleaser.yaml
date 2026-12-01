@@ -1,0 +1,89 @@
+# Release: push a tag vX.Y.Z (make release V=vX.Y.Z) and .github/workflows/release.yml
+# runs `goreleaser release`, which publishes to the GitHub release:
+#   gorai-pool_X.Y.Z_amd64.deb, gorai-pool_X.Y.Z_arm64.deb  (the robot as a Debian package)
+#   gorai-pool_X.Y.Z_linux_{amd64,arm64}                      (bare binaries)
+#   checksums.txt
+# Local: make deb (a snapshot build into dist/, nothing published).
+version: 2
+project_name: gorai-pool
+
+builds:
+  - id: gorai-pool
+    binary: gorai-pool
+    main: .
+    env:
+      - CGO_ENABLED=0
+      # Never build against the gorai-all workspace's local checkouts.
+      - GOWORK=off
+    goos: [linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w
+      - -X github.com/emergingrobotics/gorai/cmd/gorai/commands.Version={{ .Version }}
+      - -X github.com/emergingrobotics/gorai/cmd/gorai/commands.Commit={{ .ShortCommit }}
+      - -X github.com/emergingrobotics/gorai/cmd/gorai/commands.Date={{ .Date }}
+
+archives:
+  - formats: [binary]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+nfpms:
+  - id: deb
+    package_name: gorai-pool
+    file_name_template: "{{ .PackageName }}_{{ .Version }}_{{ .Arch }}"
+    formats: [deb]
+    vendor: Emerging Robotics
+    homepage: https://github.com/emergingrobotics/gorai-pool
+    maintainer: Emerging Robotics <noreply@github.com>
+    description: |-
+      Gorai robot for a backyard pool.
+      Reads the Pentair pool pump and the Aqua Temp heat pump, takes hourly pool
+      samples, runs the pool thermostat and records everything to VictoriaMetrics.
+      Needs a NATS server (JetStream) and VictoriaMetrics; scripts/install-services.sh
+      in the source repository installs both.
+    section: misc
+    priority: optional
+    bindir: /usr/bin
+    dependencies:
+      - curl
+      - passwd
+    contents:
+      # The robot's config: a dpkg conffile, so an upgrade never overwrites a
+      # local edit (the new default lands next to it as robot.json.dpkg-dist).
+      - src: robot.json
+        dst: /etc/gorai-pool/robot.json
+        type: config|noreplace
+        file_info: { mode: 0644 }
+      - src: packaging/gorai-pool.service
+        dst: /lib/systemd/system/gorai-pool.service
+        file_info: { mode: 0644 }
+      - src: scripts/gorai-pool-update.sh
+        dst: /usr/sbin/gorai-pool-update
+        file_info: { mode: 0755 }
+      - src: packaging/env.example
+        dst: /usr/share/doc/gorai-pool/env.example
+        file_info: { mode: 0644 }
+      - src: README.md
+        dst: /usr/share/doc/gorai-pool/README.md
+        file_info: { mode: 0644 }
+    scripts:
+      preinstall: packaging/preinst
+      postinstall: packaging/postinst
+      preremove: packaging/prerm
+      postremove: packaging/postrm
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}~dev.{{ .ShortCommit }}"
+
+changelog:
+  sort: asc
+  filters:
+    exclude: ["^docs:", "^chore:", "^test:"]
+
+release:
+  draft: false
+  prerelease: auto

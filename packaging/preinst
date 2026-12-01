@@ -1,0 +1,23 @@
+#!/bin/sh
+# gorai-pool preinst: take over a robot installed by the old (pre-package)
+# scripts/install-services.sh, keeping its robot.json.
+set -e
+
+if [ "$1" = install ] || [ "$1" = upgrade ]; then
+	# Its robot.json becomes the package's conffile, so dpkg keeps it as a local
+	# change instead of installing the default over it.
+	if [ -f /opt/gorai-pool/robot.json ] && [ ! -e /etc/gorai-pool/robot.json ]; then
+		mkdir -p /etc/gorai-pool
+		cp -p /opt/gorai-pool/robot.json /etc/gorai-pool/robot.json
+		chown root:root /etc/gorai-pool/robot.json
+		chmod 0644 /etc/gorai-pool/robot.json
+		echo "gorai-pool: kept /opt/gorai-pool/robot.json as /etc/gorai-pool/robot.json"
+	fi
+	# Its unit in /etc/systemd/system would shadow the packaged one.
+	old=/etc/systemd/system/gorai-pool.service
+	if [ -f "$old" ] && grep -q 'Managed by gorai-pool scripts/install-services.sh' "$old"; then
+		rm -f "$old"
+		echo "gorai-pool: removed the old $old (the package's unit replaces it)"
+	fi
+fi
+exit 0

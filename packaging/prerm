@@ -1,0 +1,9 @@
+#!/bin/sh
+# gorai-pool prerm: stop the robot when the package is removed (an upgrade
+# restarts it from postinst instead).
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+	systemctl stop gorai-pool.service || true
+	systemctl disable gorai-pool.service >/dev/null 2>&1 || true
+fi
+exit 0
