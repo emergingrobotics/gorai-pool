@@ -17,7 +17,7 @@ VM_RETENTION ?= 2y
 #   GORAI_POOL_HOST      ssh host (or user@host) that runs the robot (systemd)
 #   GORAI_POOL_CPU       that host's CPU: amd64 or arm64
 #   GORAI_POOL_DATA_DIR  where NATS, VictoriaMetrics and the Pentair session live there
-envrc = $(shell sed -nE 's/^(export )?$(1)=//p' .envrc 2>/dev/null | tail -1 | tr -d "\"'")
+envrc = $(shell sed -nE 's/^(export )?$(1)=//p' .envrc 2>/dev/null | tail -1 | sed -E 's/[[:space:]]+\#.*$$//' | tr -d "\"'")
 GORAI_POOL_HOST     ?= $(call envrc,GORAI_POOL_HOST)
 GORAI_POOL_CPU      ?= $(or $(call envrc,GORAI_POOL_CPU),arm64)
 GORAI_POOL_DATA_DIR ?= $(or $(call envrc,GORAI_POOL_DATA_DIR),/var/lib/gorai-pool)
@@ -53,7 +53,7 @@ COMPOSE := docker compose --env-file .envrc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs aws-env aws-publish aws-install aws-start aws-stop aws-status clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs uninstall-services aws-env aws-publish aws-install aws-start aws-stop aws-status clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -150,11 +150,24 @@ install-services: build-cross ## Install NATS + VictoriaMetrics + robot as syste
 
 host-status: ## Show the systemd stack on GORAI_POOL_HOST
 	$(REQUIRE_HOST)
-	@ssh $(GORAI_POOL_HOST) 'systemctl --no-pager status nats-server victoriametrics gorai-pool | grep -E "^[^ ]|Active:"'
+	@ssh $(GORAI_POOL_HOST) 'for u in gorai-pool nats-server victoriametrics; do printf "%-16s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done'
 
 host-logs: ## Follow the robot's journal on GORAI_POOL_HOST
 	$(REQUIRE_HOST)
 	ssh -t $(GORAI_POOL_HOST) 'journalctl -u gorai-pool -f -n 100'
+
+# Never defaults to GORAI_POOL_HOST (the live robot): name the host explicitly.
+# The data archive is copied to ~ here and also left in ~ on that host.
+UNINSTALL_HOST     ?=
+UNINSTALL_DATA_DIR ?= $(GORAI_POOL_DATA_DIR)
+uninstall-services: ## Remove the whole stack + data from UNINSTALL_HOST=<host> (sudo there; data archived to ~ first)
+	@test -n "$(UNINSTALL_HOST)" || { echo "name the host: make uninstall-services UNINSTALL_HOST=nano1"; exit 1; }
+	@a=gorai-pool-data-$(UNINSTALL_HOST)-$$(date +%Y%m%d-%H%M).tar.gz; \
+	scp -q scripts/uninstall-services.sh $(UNINSTALL_HOST):/tmp/gorai-pool-uninstall.sh && \
+	ssh -t $(UNINSTALL_HOST) "sudo env DATA_DIR=$(UNINSTALL_DATA_DIR) ARCHIVE=\$$HOME/$$a bash /tmp/gorai-pool-uninstall.sh" && \
+	if ssh $(UNINSTALL_HOST) "test -f $$a"; then \
+		scp -q $(UNINSTALL_HOST):$$a "$$HOME/$$a" && echo "data archive: $$HOME/$$a (also ~/$$a on $(UNINSTALL_HOST))"; \
+	fi
 
 aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins from .envrc in SSM (POOL_ENV_PARAMETER)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }

@@ -421,6 +421,8 @@ make install-services   # once, and after changing .envrc logins or versions (su
 make deploy             # update the robot: cross-compile, copy, validate robot.json, restart (no password)
 make host-status        # the three units
 make host-logs          # follow the robot's journal
+make uninstall-services UNINSTALL_HOST=nano1   # remove the whole stack from a host (sudo there);
+                        # its data is archived to ~ here (and ~ there) before it is deleted
 make swim-today HOST=nano1 W=12:00-14:00   # watch, sample-now and swim-today all take HOST=
 ```
 
