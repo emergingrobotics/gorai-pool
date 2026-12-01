@@ -75,21 +75,27 @@ The logins reach the host only through `make install-services` (`/etc/gorai-pool
 ## Running on AWS (er-pool)
 
 `er/aws/servers/terraform/pool.tf` builds **er-pool**: an Ubuntu 24.04 arm64 instance
-with no inbound ports (SSM and ZeroTier only) that runs the same three systemd services
-and doubles as a dev box. Its cloud-init installs the stack from two places this repo
-writes to:
+with no inbound ports (SSM and ZeroTier only) that runs the same systemd services and
+doubles as a dev box. **Every step is explicit; nothing starts the robot on its own:**
 
 ```bash
 make aws-env       # PENTAIR_*/AQUATEMP_* from .envrc -> SSM SecureString /er/pool/gorai-pool-env
-make aws-release   # arm64 binary + robot.json + install-services.sh -> s3://er-gorai-pool-<account>/release/,
-                   # then re-runs the installer on the instance via SSM (restarts only what changed)
-make aws-status    # the services, ZeroTier and the dev-environment bootstrap, via SSM
+make aws-publish   # copy this release (arm64 binary, robot.json, installer) to
+                   # s3://er-gorai-pool-<account>/release/. Installs nothing.
+make aws-install   # er-pool installs the published release + logins (via SSM). Never starts,
+                   # stops, enables or disables the robot; a running robot is restarted only
+                   # if the release changed it.
+make aws-start     # enable + start the robot: from now on it drives the pump
+make aws-stop      # stop + disable it (stays off across reboots and later installs)
+make aws-status    # robot, NATS, VictoriaMetrics, ZeroTier, dev bootstrap; the published release
 make watch HOST=er-pool   # over ZeroTier (NATS 4222 is never public)
 ```
 
-S3 is the source of truth there: a rebuilt instance installs the latest release, so use
-`make aws-release`, not `make deploy`, for er-pool. Only one robot may drive the pump:
-keep nano1's `gorai-pool` stopped and disabled while er-pool runs.
+At first boot er-pool installs NATS, VictoriaMetrics and, if a release and the logins
+are already published, the robot, but leaves the robot stopped and disabled. A rebuilt
+instance installs whatever is in S3, so publish with `make aws-publish`, not
+`make deploy`, for er-pool. Only one robot may drive the pump: `make aws-start` only
+while nano1's `gorai-pool` is stopped and disabled.
 
 ## Local testing (Docker)
 
@@ -177,6 +183,12 @@ every hour (`at_minute`) the `sampler` service takes a sample:
      latest reading, i.e. settled rather than priming values.
   4. Stop `Gorai`, then turn the heat pump back on if it was on before.
 
+**On robot start** (`sample_on_start`, default true) a sample is also taken as soon as
+both the pump and heat pump report fresh readings (waiting at most `startup_wait`, 10m),
+so a restart is not blind to the pool temperature until the next `at_minute`. It runs
+after any leftover cleanup (below), and is dropped if a scheduled or manual sample
+has already run.
+
 Cleanup (step 4) always runs, even if a step fails or the robot is stopping, and is
 retried; the systemd unit gives it a 3-minute stop timeout. A marker in
 NATS JetStream KV records a sample in progress, so after a crash the robot finishes
@@ -192,7 +204,7 @@ Each sample is one message on `gorai.pool.sampler.data`, recorded as `sample_*`:
 | Field | Notes |
 |---|---|
 | `mode` | `observed` (0) or `forced` (1) |
-| `trigger` | `schedule` (0) or `manual` (1) |
+| `trigger` | `schedule` (0), `manual` (1) or `startup` (2) |
 | `ok` | Both readings arrived |
 | `pool_temp_c`, `inlet_temp_c`, `outlet_temp_c`, `ambient_temp_c` | From the heat pump reading used |
 | `flow_gpm`, `power_w`, `speed_pct` | The latest pump reading, from when the temperature was taken |

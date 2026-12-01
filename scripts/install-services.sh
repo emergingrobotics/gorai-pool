@@ -42,9 +42,12 @@
 #                                             lines become /etc/gorai-pool/env (unset: keep it)
 #   PENTAIR_TOKENS     ~DEPLOY_USER/.config/pentair/tokens.json
 #                                            seeds the robot's Pentair session if it has none
+#   ROBOT_START        1                     1 = enable and start the robot; 0 = never change
+#                                             whether it is enabled or running (it is only
+#                                             restarted if already running and something changed)
 #
-# The robot is started only once its binary, robot.json and env file are in
-# place; until then NATS and VictoriaMetrics run on their own.
+# The robot can run only once its binary, robot.json and env file are in place;
+# until then NATS and VictoriaMetrics run on their own.
 
 set -euo pipefail
 
@@ -62,6 +65,7 @@ DEPLOY_USER=${DEPLOY_USER:-${SUDO_USER:-}}
 ROBOT_BIN=${ROBOT_BIN:-}
 ROBOT_CONFIG=${ROBOT_CONFIG:-}
 ROBOT_ENV=${ROBOT_ENV:-}
+ROBOT_START=${ROBOT_START:-1}
 [ "$DEPLOY_USER" = root ] && DEPLOY_USER=
 if [ -z "${PENTAIR_TOKENS:-}" ] && [ -n "$DEPLOY_USER" ]; then
 	PENTAIR_TOKENS="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)/.config/pentair/tokens.json"
@@ -333,9 +337,9 @@ if [ -n "$DEPLOY_USER" ]; then
 fi
 
 ROBOT_READY=1
-ROBOT_STATE=enabled
+ROBOT_STATE=installed
 for f in "$ROBOT_DIR/gorai-pool" "$ROBOT_DIR/robot.json" "$ROBOT_ENV_FILE"; do
-	[ -f "$f" ] || { ROBOT_READY=; ROBOT_STATE="not installed"; log "robot not started yet: no $f (set ROBOT_BIN / ROBOT_CONFIG / ROBOT_ENV)"; }
+	[ -f "$f" ] || { ROBOT_READY=; ROBOT_STATE="not installed"; log "robot not installed yet: no $f (set ROBOT_BIN / ROBOT_CONFIG / ROBOT_ENV)"; }
 done
 
 # --- data ----------------------------------------------------------------------
@@ -381,20 +385,40 @@ wait_ok() {
 wait_ok nats-server "http://127.0.0.1:$NATS_MONITOR_PORT/healthz?js-enabled-only=true"
 wait_ok victoriametrics "http://127.0.0.1:$VM_PORT/health"
 
-if [ -n "$ROBOT_READY" ]; then
-	systemctl enable --quiet gorai-pool
-	if [ -n "${CHANGED[gorai-pool]:-}" ] || ! systemctl is-active --quiet gorai-pool; then
-		log "(re)starting gorai-pool (a running sample gets up to 3m to finish)"
-		systemctl restart gorai-pool
-	else
-		log "gorai-pool unchanged and running"
-	fi
+# check_robot: fail loudly if the robot did not stay up after a (re)start.
+check_robot() {
 	sleep 5
 	if ! systemctl is-active --quiet gorai-pool; then
 		journalctl -u gorai-pool -n 30 --no-pager >&2 || true
 		die "gorai-pool is not running"
 	fi
 	log "gorai-pool running"
+}
+
+if [ -n "$ROBOT_READY" ] && [ "$ROBOT_START" = 1 ]; then
+	systemctl enable --quiet gorai-pool
+	ROBOT_STATE=enabled
+	if [ -n "${CHANGED[gorai-pool]:-}" ] || ! systemctl is-active --quiet gorai-pool; then
+		log "(re)starting gorai-pool (a running sample gets up to 3m to finish)"
+		systemctl restart gorai-pool
+	else
+		log "gorai-pool unchanged and running"
+	fi
+	check_robot
+elif [ -n "$ROBOT_READY" ]; then
+	# Installed only: whether the robot runs is decided elsewhere (aws-start/aws-stop).
+	ROBOT_STATE="$(systemctl is-enabled gorai-pool 2>/dev/null || true), $(systemctl is-active gorai-pool 2>/dev/null || true)"
+	if systemctl is-active --quiet gorai-pool; then
+		if [ -n "${CHANGED[gorai-pool]:-}" ]; then
+			log "restarting the running gorai-pool on the new version (a running sample gets up to 3m)"
+			systemctl restart gorai-pool
+			check_robot
+		else
+			log "gorai-pool unchanged and running"
+		fi
+	else
+		log "gorai-pool installed, not running (ROBOT_START=0: start it deliberately)"
+	fi
 fi
 
 cat <<EOF

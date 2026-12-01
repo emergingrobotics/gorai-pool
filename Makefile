@@ -27,9 +27,10 @@ INSTALL_ENV     ?=
 CROSS_BINARY    := $(BINARY)-linux-$(GORAI_POOL_CPU)
 REQUIRE_HOST     = @test -n "$(GORAI_POOL_HOST)" || { echo "set GORAI_POOL_HOST in .envrc (or make $@ GORAI_POOL_HOST=nano1)"; exit 1; }
 
-# AWS host (er-pool, built by er/aws/servers/terraform pool.tf). S3 release bucket
-# and SSM logins parameter are the source of truth there; the instance installs
-# from them at first boot and whenever aws-release asks it to.
+# AWS host (er-pool, built by er/aws/servers/terraform pool.tf). Every step is
+# explicit: aws-publish copies a release to S3, aws-install has the instance
+# install it (never changing whether the robot runs), aws-start / aws-stop decide
+# whether the robot drives the pump. Nothing starts the robot on its own.
 POOL_AWS_PROFILE    ?= $(or $(call envrc,POOL_AWS_PROFILE),herlein-main-2025)
 POOL_AWS_REGION     ?= $(or $(call envrc,POOL_AWS_REGION),us-west-2)
 POOL_RELEASE_BUCKET ?= $(call envrc,POOL_RELEASE_BUCKET)
@@ -38,7 +39,7 @@ POOL_INSTANCE_NAME  ?= er-pool
 AWS_POOL = aws --profile $(POOL_AWS_PROFILE) --region $(POOL_AWS_REGION)
 # er-gorai-pool-<account> unless POOL_RELEASE_BUCKET is set (terraform output pool_release_bucket).
 POOL_BUCKET = $(or $(POOL_RELEASE_BUCKET),er-gorai-pool-$$($(AWS_POOL) sts get-caller-identity --query Account --output text))
-POOL_INSTANCE = $$($(AWS_POOL) ec2 describe-instances --filters Name=tag:Name,Values=$(POOL_INSTANCE_NAME) Name=instance-state-name,Values=running --query 'Reservations[].Instances[].InstanceId' --output text)
+AWS_SSM = POOL_AWS_PROFILE=$(POOL_AWS_PROFILE) POOL_AWS_REGION=$(POOL_AWS_REGION) POOL_INSTANCE_NAME=$(POOL_INSTANCE_NAME) scripts/aws-ssm.sh
 
 # Bus for watch / sample-now / swim-today: HOST=nano1 for the pool host (port 4222),
 # or without HOST the local Docker test stack (NATS_PORT in .envrc).
@@ -52,7 +53,7 @@ COMPOSE := docker compose --env-file .envrc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs aws-env aws-release aws-status clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs aws-env aws-publish aws-install aws-start aws-stop aws-status clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -164,30 +165,28 @@ aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins from .envrc in SSM (POOL_
 		--value "file://$$f" --query Version --output text >/dev/null && \
 	echo "logins stored in SSM $(POOL_ENV_PARAMETER) ($$(cut -d= -f1 "$$f" | tr '\n' ' '))"
 
-aws-release: build-arm64 ## AWS: publish robot (binary, robot.json, installer) to S3 and reinstall it on er-pool
+aws-publish: build-arm64 ## AWS: copy this release (arm64 binary, robot.json, installer) to S3; installs nothing
 	@b=$(POOL_BUCKET); \
 	$(AWS_POOL) s3 cp --quiet $(BINARY)-linux-arm64 s3://$$b/release/gorai-pool && \
 	$(AWS_POOL) s3 cp --quiet $(ROBOT_CONFIG) s3://$$b/release/robot.json && \
 	$(AWS_POOL) s3 cp --quiet scripts/install-services.sh s3://$$b/release/install-services.sh && \
-	echo "published to s3://$$b/release/ ($$(git describe --always --dirty))"; \
-	iid=$(POOL_INSTANCE); \
-	if [ -z "$$iid" ] || [ "$$iid" = None ]; then echo "no running $(POOL_INSTANCE_NAME): it installs this release at first boot"; exit 0; fi; \
-	cid=$$($(AWS_POOL) ssm send-command --instance-ids $$iid --document-name AWS-RunShellScript \
-		--comment "gorai-pool release" --parameters commands=/opt/bootstrap/install-gorai-pool.sh \
-		--query Command.CommandId --output text) && \
-	echo "installing on $$iid (SSM command $$cid; a running sample gets up to 3m)..." && \
-	$(AWS_POOL) ssm wait command-executed --command-id $$cid --instance-id $$iid 2>/dev/null; \
-	$(AWS_POOL) ssm get-command-invocation --command-id $$cid --instance-id $$iid \
-		--query '[Status,StandardOutputContent,StandardErrorContent]' --output text | tail -25
+	echo "published $$(git describe --always --dirty) to s3://$$b/release/ (make aws-install to install it)"
 
-aws-status: ## AWS: er-pool instance and the three services on it (via SSM)
-	@iid=$(POOL_INSTANCE); [ -n "$$iid" ] && [ "$$iid" != None ] || { echo "no running $(POOL_INSTANCE_NAME)"; exit 1; }; \
-	cid=$$($(AWS_POOL) ssm send-command --instance-ids $$iid --document-name AWS-RunShellScript \
-		--parameters 'commands=["systemctl is-active nats-server victoriametrics gorai-pool zerotier-one er-dev-bootstrap || true","zerotier-cli listnetworks | tail -n +2"]' \
-		--query Command.CommandId --output text) && \
-	$(AWS_POOL) ssm wait command-executed --command-id $$cid --instance-id $$iid 2>/dev/null; \
-	echo "$(POOL_INSTANCE_NAME) $$iid"; \
-	$(AWS_POOL) ssm get-command-invocation --command-id $$cid --instance-id $$iid --query StandardOutputContent --output text
+aws-install: ## AWS: er-pool installs the release from S3 + logins from SSM (never starts/stops the robot)
+	@$(AWS_SSM) /opt/bootstrap/install-gorai-pool.sh
+
+aws-start: ## AWS: enable and start the robot on er-pool (it will drive the pump; nothing else may)
+	@echo "starting gorai-pool on $(POOL_INSTANCE_NAME): make sure no other robot (nano1) runs against the pump"
+	@$(AWS_SSM) 'test -x /opt/gorai-pool/gorai-pool || { echo "robot not installed: make aws-publish aws-install"; exit 1; }' \
+		'systemctl enable --now gorai-pool' 'sleep 5' 'systemctl is-active gorai-pool'
+
+aws-stop: ## AWS: stop and disable the robot on er-pool (stays off across reboots and installs)
+	@SSM_TIMEOUT=300 $(AWS_SSM) 'systemctl disable --now gorai-pool' 'echo "gorai-pool: $$(systemctl is-enabled gorai-pool), $$(systemctl is-active gorai-pool)"'
+
+aws-status: ## AWS: robot, NATS, VictoriaMetrics, ZeroTier and the dev bootstrap on er-pool (via SSM)
+	@$(AWS_SSM) 'for u in gorai-pool nats-server victoriametrics zerotier-one er-dev-bootstrap; do printf "%-17s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done' \
+		'zerotier-cli listnetworks | tail -n +2'
+	@echo "published release (s3):"; $(AWS_POOL) s3 ls s3://$(POOL_BUCKET)/release/ | sed 's/^/  /'
 
 clean: ## Remove build output
 	rm -rf bin/
