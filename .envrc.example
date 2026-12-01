@@ -1,5 +1,5 @@
 # Copy to .envrc (gitignored) and fill in. Works with direnv (`direnv allow`), and
-# `make stack-up` / `make run` read it directly, so direnv is optional.
+# The make targets read it directly, so direnv is optional.
 
 # Pentair Home account. With a live session cached in ~/.config/pentair (from the
 # `pentair login` CLI or an earlier run) the password can stay empty.
@@ -12,16 +12,17 @@ export PENTAIR_DEFAULT_DEVICE=
 export AQUATEMP_USERNAME=
 export AQUATEMP_PASSWORD=
 
-# Host ports (change if something else already uses them).
+# Local Docker test stack only (make stack-up): host ports (change if something
+# else already uses them). The pool host always uses 4222 / 8222 / 8428 / 10101.
 export NATS_PORT=4222
 export NATS_MONITOR_PORT=8222
 export VM_PORT=8428
 export DASHBOARD_PORT=10101
 
-# Where NATS and VictoriaMetrics keep their data.
+# Local Docker test stack only: where its NATS and VictoriaMetrics keep their data.
 export POOL_DATA_DIR=./data
 
-# Run the containers as this user so the data and the Pentair token file stay
+# Local Docker test stack only: run the containers as this user so the data and the Pentair token file stay
 # yours (`id -u` / `id -g`).
 export POOL_UID=1000
 export POOL_GID=1000

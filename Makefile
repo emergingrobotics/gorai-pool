@@ -27,22 +27,19 @@ INSTALL_ENV     ?=
 CROSS_BINARY    := $(BINARY)-linux-$(GORAI_POOL_CPU)
 REQUIRE_HOST     = @test -n "$(GORAI_POOL_HOST)" || { echo "set GORAI_POOL_HOST in .envrc (or make $@ GORAI_POOL_HOST=nano1)"; exit 1; }
 
-# Bus for watch / sample-now / swim-today: the local compose stack (NATS_PORT in
-# .envrc), or HOST=nano1 for the systemd stack on a deploy host (port 4222).
+# Bus for watch / sample-now / swim-today: HOST=nano1 for the pool host (port 4222),
+# or without HOST the local Docker test stack (NATS_PORT in .envrc).
 HOST ?=
 TOOL_NATS = $(if $(HOST),nats://$(HOST):4222,nats://localhost:$(or $(call envrc,NATS_PORT),4222))
 
-# .envrc (direnv style, `export KEY=value`) feeds both the robot's environment
-# (env_file in compose.yaml) and compose's own ${...} substitutions.
+# Docker is for local testing only; the pool host runs systemd services
+# (install-services, deploy). .envrc (direnv style, `export KEY=value`) feeds both
+# the robot's environment (env_file in compose.yaml) and compose's ${...}.
 COMPOSE := docker compose --env-file .envrc
-
-# Docker cannot run containers when its storage sits on an overlayfs root
-# (FriendlyELEC images and others; docs/docker-storage.md). Fail early with the fix.
-DOCKER_PREFLIGHT = @scripts/docker-storage.sh check --quiet || { scripts/docker-storage.sh check; exit 1; }
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs docker-check docker-fix clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -57,7 +54,7 @@ build-cross: ## Cross-compile for the deploy host (linux/GORAI_POOL_CPU)
 build-arm64: ## Cross-compile for linux/arm64 (Raspberry Pi, Jetson Nano, ...)
 	$(MAKE) build-cross GORAI_POOL_CPU=arm64
 
-run: build ## Run the robot on this host against NATS_URL (reads .envrc if present)
+run: build ## Local test: run the robot here against NATS_URL (reads .envrc; drives the real pump!)
 	@[ -f .envrc ] && . ./.envrc; NATS_URL=$${NATS_URL:-$(NATS_URL)} ./$(BINARY) run $(ROBOT_CONFIG)
 
 test: ## Run unit tests
@@ -71,16 +68,15 @@ check: ## gofmt check, go vet, tests with -race
 	go vet ./...
 	go test -race ./...
 
-stack-up: ## Build and start NATS + VictoriaMetrics + robot in Docker (needs .envrc)
+stack-up: ## Local test: build and start NATS + VictoriaMetrics + robot in Docker (drives the real pump!)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
-	$(DOCKER_PREFLIGHT)
 	@d=$$(sed -nE 's/^(export )?POOL_DATA_DIR=//p' .envrc | grep . || echo ./data); mkdir -p $$d/nats $$d/vm
 	$(COMPOSE) up -d --build
 
-stack-down: ## Stop the stack (data stays in ./data)
+stack-down: ## Local test: stop the Docker stack (data stays in ./data)
 	$(COMPOSE) down
 
-stack-logs: ## Follow the robot's logs
+stack-logs: ## Local test: follow the Docker robot's logs
 	$(COMPOSE) logs -f --tail=100 robot
 
 watch: ## Live view of the bus (pump, heat pump, samples, problems); HOST=nano1 for the deploy host
@@ -92,29 +88,27 @@ sample-now: ## Run a pool sample now and watch it; HOST=nano1 for the deploy hos
 swim-today: ## Swim window for today only: make swim-today HOST=nano1 W=12:00-14:00 (W=none, W=clear; no W shows it)
 	@GOWORK=off go run ./cmd/swim-today -nats $(TOOL_NATS) $(W)
 
-stack-status: ## Show containers and what is being recorded
+stack-status: ## Local test: containers and what is being recorded
 	@$(COMPOSE) ps --format '  {{.Service}}: {{.State}} ({{.Status}})'
 	@python3 scripts/stack_status.py http://localhost:$$(sed -nE 's/^(export )?VM_PORT=//p' .envrc 2>/dev/null | grep . || echo 8428)
 
-nats-up: ## Start the external NATS bus (JetStream) in Docker on :4222, monitor :8222
-	$(DOCKER_PREFLIGHT)
+nats-up: ## Local test: NATS (JetStream) in Docker on :4222, monitor :8222
 	mkdir -p $(NATS_DATA)
 	docker run -d --rm --name $(NATS_CONTAINER) -p 4222:4222 -p 8222:8222 -v $(NATS_DATA):/data \
 		$(NATS_IMAGE) -js -sd /data -m 8222
 
-nats-down: ## Stop the NATS container (JetStream data stays in data/nats)
+nats-down: ## Local test: stop the NATS container (JetStream data stays in data/nats)
 	docker stop $(NATS_CONTAINER)
 
-vm-up: ## Start VictoriaMetrics in Docker on :8428 (vmui at http://localhost:8428/vmui)
-	$(DOCKER_PREFLIGHT)
+vm-up: ## Local test: VictoriaMetrics in Docker on :8428 (vmui at http://localhost:8428/vmui)
 	mkdir -p $(VM_DATA)
 	docker run -d --rm --name $(VM_CONTAINER) -p 8428:8428 -v $(VM_DATA):/storage \
 		$(VM_IMAGE) -storageDataPath=/storage -retentionPeriod=$(VM_RETENTION)
 
-vm-down: ## Stop the VictoriaMetrics container (data stays in data/vm)
+vm-down: ## Local test: stop the VictoriaMetrics container (data stays in data/vm)
 	docker stop $(VM_CONTAINER)
 
-vm-logs: ## Follow VictoriaMetrics logs
+vm-logs: ## Local test: follow the VictoriaMetrics container logs
 	docker logs -f $(VM_CONTAINER)
 
 deploy: build-cross ## Update the robot on GORAI_POOL_HOST (binary + robot.json; validated, then restarted)
@@ -130,7 +124,7 @@ deploy: build-cross ## Update the robot on GORAI_POOL_HOST (binary + robot.json;
 		systemctl is-active --quiet gorai-pool.service || { journalctl -u gorai-pool -n 30 --no-pager; exit 1; }; \
 		echo "gorai-pool running on $$(hostname)"'
 
-install-services: build-cross ## Install NATS + VictoriaMetrics + robot as systemd services on GORAI_POOL_HOST (sudo there; stops the Docker stack)
+install-services: build-cross ## Install NATS + VictoriaMetrics + robot as systemd services on GORAI_POOL_HOST (sudo there)
 	$(REQUIRE_HOST)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
 	@stage=$$(ssh $(GORAI_POOL_HOST) 'umask 077; mktemp -d /tmp/gorai-pool-install.XXXXXX') && \
@@ -147,12 +141,6 @@ host-status: ## Show the systemd stack on GORAI_POOL_HOST
 host-logs: ## Follow the robot's journal on GORAI_POOL_HOST
 	$(REQUIRE_HOST)
 	ssh -t $(GORAI_POOL_HOST) 'journalctl -u gorai-pool -f -n 100'
-
-docker-check: ## Check that Docker can run containers on this host's storage (overlayfs root)
-	@scripts/docker-storage.sh check
-
-docker-fix: ## Move Docker's storage off an overlayfs root on this host (sudo; stops Docker)
-	sudo scripts/docker-storage.sh fix
 
 clean: ## Remove build output
 	rm -rf bin/

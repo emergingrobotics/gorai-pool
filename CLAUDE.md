@@ -15,13 +15,11 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
   code and spec in step. Data sources are `Provider`s (`provider.go`); only `none` exists so far.
 - `docs/heating.md` — pool volume, heat-output PromQL, time-to-target method. Update the observed
   figures there when new heating data changes them.
-- `docs/docker-storage.md` + `scripts/docker-storage.sh` — Docker on an overlayfs root
-  (FriendlyELEC etc.): `check` is the preflight of the Docker make targets, `fix` moves
-  containerd/dockerd storage onto the real partition. Keep script and doc in step.
 - `scripts/install-services.sh` — the pool host's stack as systemd units (`nats-server`,
   `victoriametrics`, `gorai-pool`); `make install-services` runs it over ssh+sudo, `make deploy`
-  updates `/opt/gorai-pool` and restarts the robot without a password. It removes the compose
-  stack's containers so only one robot drives the pump. `compose.yaml` is for dev machines.
+  updates `/opt/gorai-pool` and restarts the robot without a password. No Docker on the
+  pool host: `compose.yaml`, `Dockerfile` and the `stack-*`/`nats-up`/`vm-up` targets are for local
+  testing only. Only one robot may drive the pump at a time.
 - `internal/tick/` — wall-clock-aligned ticking shared by clock and weather.
 - `internal/natstest/` — in-process NATS server and collectors for tests.
 - `services/sampler/` — `sampler/pool`: hourly sample. Controls real equipment (pump program, heat

@@ -16,13 +16,12 @@
 # downgrades to the pinned versions, rewrites config and units, and restarts only
 # what changed. Data is never deleted.
 #
-# Moving from `make stack-up`: the Docker containers of compose project
-# gorai-pool are stopped (the robot gets 3m to finish a sample) and removed, so
-# only one robot ever drives the pump. Point DATA_DIR at the stack's
-# POOL_DATA_DIR to keep its JetStream state and metrics; the files are chowned
-# to SERVICE_USER.
+# Only one robot may drive the pump: make sure no other one (another host, a
+# local Docker test stack) is running against the same devices. Existing files
+# in DATA_DIR (for example copied from an earlier host) are chowned to
+# SERVICE_USER and used.
 #
-# Settings (environment variables; defaults match compose.yaml and robot.json):
+# Settings (environment variables; defaults match robot.json):
 #   NATS_VERSION       2.12.15
 #   VM_VERSION         1.110.0
 #   DATA_DIR           /var/lib/gorai-pool   (nats/, vm/ and pentair/ go under it;
@@ -43,7 +42,6 @@
 #                                             lines become /etc/gorai-pool/env (unset: keep it)
 #   PENTAIR_TOKENS     ~DEPLOY_USER/.config/pentair/tokens.json
 #                                            seeds the robot's Pentair session if it has none
-#   STOP_DOCKER_STACK  1                     0 = leave gorai-pool containers alone
 #
 # The robot is started only once its binary, robot.json and env file are in
 # place; until then NATS and VictoriaMetrics run on their own.
@@ -64,7 +62,6 @@ DEPLOY_USER=${DEPLOY_USER:-${SUDO_USER:-}}
 ROBOT_BIN=${ROBOT_BIN:-}
 ROBOT_CONFIG=${ROBOT_CONFIG:-}
 ROBOT_ENV=${ROBOT_ENV:-}
-STOP_DOCKER_STACK=${STOP_DOCKER_STACK:-1}
 [ "$DEPLOY_USER" = root ] && DEPLOY_USER=
 if [ -z "${PENTAIR_TOKENS:-}" ] && [ -n "$DEPLOY_USER" ]; then
 	PENTAIR_TOKENS="$(getent passwd "$DEPLOY_USER" | cut -d: -f6)/.config/pentair/tokens.json"
@@ -116,12 +113,11 @@ install_if_changed() {
 	return 0
 }
 
-# port_free PORT SERVICE: fail if PORT is held by something other than SERVICE
-# (for example the `make nats-up` / `make stack-up` Docker containers).
+# port_free PORT SERVICE: fail if PORT is held by something other than SERVICE.
 port_free() {
 	systemctl is-active --quiet "$2" && return 0
 	if ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; then
-		die "port $1 is already in use (docker ps? make stack-down / nats-down / vm-down) - or set a different port"
+		die "port $1 is already in use by another program (ss -ltnp 'sport = :$1') - stop it or set a different port"
 	fi
 }
 
@@ -342,27 +338,15 @@ for f in "$ROBOT_DIR/gorai-pool" "$ROBOT_DIR/robot.json" "$ROBOT_ENV_FILE"; do
 	[ -f "$f" ] || { ROBOT_READY=; ROBOT_STATE="not installed"; log "robot not started yet: no $f (set ROBOT_BIN / ROBOT_CONFIG / ROBOT_ENV)"; }
 done
 
-# --- move off the Docker stack ---------------------------------------------------
+# --- data ----------------------------------------------------------------------
 
-if [ "$STOP_DOCKER_STACK" = 1 ] && command -v docker >/dev/null; then
-	ids=$(docker ps -aq --filter label=com.docker.compose.project=gorai-pool 2>/dev/null || true)
-	if [ -n "$ids" ]; then
-		log "stopping and removing the Docker stack (compose project gorai-pool; up to 3m for a running sample)"
-		# shellcheck disable=SC2086
-		docker stop -t 180 $ids >/dev/null
-		# shellcheck disable=SC2086
-		docker rm $ids >/dev/null
-	fi
-fi
-
-# Data written by the containers (or an earlier user) becomes the service user's.
+# Data copied from elsewhere (or written by an earlier user) becomes the service user's.
 if [ -n "$(find "$DATA_DIR" ! -user "$SERVICE_USER" -print -quit)" ]; then
 	log "chowning $DATA_DIR to $SERVICE_USER"
 	chown -R "$SERVICE_USER:$SERVICE_USER" "$DATA_DIR"
 fi
 
-# Seed the robot's Pentair session (after the Docker robot stopped, so it is the
-# newest copy). The robot keeps it fresh from then on.
+# Seed the robot's Pentair session. The robot keeps it fresh from then on.
 if [ ! -f "$DATA_DIR/pentair/tokens.json" ] && [ -n "${PENTAIR_TOKENS:-}" ] && [ -f "$PENTAIR_TOKENS" ]; then
 	log "seeding the Pentair session from $PENTAIR_TOKENS"
 	install -m 0600 -o "$SERVICE_USER" -g "$SERVICE_USER" "$PENTAIR_TOKENS" "$DATA_DIR/pentair/tokens.json"

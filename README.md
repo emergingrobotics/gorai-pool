@@ -22,80 +22,92 @@ server can share it.
 
 Disclaimer: This works for me — that's the entire guarantee. Built with AI in the loop, so check your own biases before you love it or hate it on principle. Use at your own risk, fork freely, and don't @ me when it explodes. (But do drop me a note if it helps — pay it forward.)
 
-## Quick start: the long-running stack
+## Quick start: the pool host
 
-The pool host (nano1) runs the stack as systemd services, set up by `make
-install-services` and updated by `make deploy`: see
-[Running on the pool host](#running-on-the-pool-host-systemd). `compose.yaml` is the same
-stack in Docker for a dev machine: a separate NATS bus (JetStream), VictoriaMetrics
-(2-year retention) and the robot, each restarting on failure.
+The robot runs on the pool host (nano1) as three systemd services: NATS (JetStream),
+VictoriaMetrics (2-year retention) and the robot. All three start at boot and restart if
+they exit. No Docker. Details: [Running on the pool host](#running-on-the-pool-host-systemd).
 
 ```bash
-cp .envrc.example .envrc  # fill in the Pentair / Aqua Temp logins (.envrc is gitignored)
-make stack-up             # build the robot image and start all three
-make watch                # live view in a second terminal (Ctrl-C to quit)
-make stack-status         # containers, recorder health, latest value of every series
-make stack-logs           # follow the robot's own log
-make sample-now           # run a pool sample now and watch it
-make stack-down           # stop (data stays in ./data)
+cp .envrc.example .envrc     # logins + GORAI_POOL_HOST / _CPU / _DATA_DIR (.envrc is gitignored)
+make install-services        # once (sudo password on the host)
+make deploy                  # after every change to the code or robot.json
+make watch HOST=nano1        # live view (Ctrl-C to quit)
+make host-status             # the three services
+make host-logs               # follow the robot's journal
+make sample-now HOST=nano1   # run a pool sample now and watch it
 ```
-
-On a board whose root filesystem is an overlayfs (FriendlyELEC NanoPi images, Raspberry
-Pi OS with the overlay turned on), Docker can pull images but can't start containers.
-The Docker targets check for this and stop; `make docker-fix` moves Docker's storage
-onto a real filesystem. See [docs/docker-storage.md](docs/docker-storage.md).
 
 ### Runbook
 
-1. **Start:** `make stack-up`. Rebuilds the robot from this checkout, so run it again after
-   pulling changes; data in `./data` is kept.
-2. **Watch:** `make watch` in a second terminal (or a `tmux`/`screen` pane, so it keeps
-   going when you disconnect). Times are in the `timezone` from `robot.json`. Expect:
+1. **Update:** `make deploy` cross-compiles this checkout, validates `robot.json` on the
+   host and restarts the robot. JetStream state (filtration time, swim overrides) and
+   metrics are kept.
+2. **Watch:** `make watch HOST=nano1` in a terminal (or a `tmux`/`screen` pane). Times are
+   in the `timezone` from `robot.json`. Expect:
    - `PP` a pump line when it starts/stops or changes program, and once a minute while it runs
    - `HP` a heat pump line every 2 minutes
    - `--` a separator at the top of every hour, then `SM sample OK ...` within ~2 minutes
    - `!!` anything that needs attention (below)
-3. **Check later:** `make stack-status` shows how many hours of data each device has and
-   the latest value of every series; vmui at <http://localhost:8428/vmui> graphs it
+3. **Check later:** vmui at <http://nano1:8428/vmui> graphs everything
    (`sample_pool_temp_c` is the hourly pool temperature).
-4. **Stop:** `make stack-down`. Stopping mid-sample is safe: the robot gets 3 minutes to
-   stop `Gorai` and turn the heat pump back on, and finishes the job on its next start if
-   it could not.
+4. **Stop:** `ssh nano1 sudo systemctl stop gorai-pool` (no password needed). Stopping
+   mid-sample is safe: the robot gets 3 minutes to stop `Gorai` and turn the heat pump
+   back on, and finishes the job on its next start if it could not. It starts again at
+   the next boot unless disabled (`sudo systemctl disable gorai-pool`, password).
 
 What a `!!` line means:
 
 | Watcher line | Meaning | Do |
 |---|---|---|
 | `heat_pump_restore_failed` (red background) | A sample turned the heat pump off and could not turn it back on | Check the heat pump in the Aqua Temp app and turn it on |
-| `pool-pump source_down reason=reauth_required` | The Pentair session is dead or the password was rejected | Set `PENTAIR_PASSWORD` in `.envrc`, `make stack-up` |
-| `heat-pump source_down reason=auth_failed` | Aqua Temp rejected the login | Fix `AQUATEMP_PASSWORD`, `make stack-up` |
+| `pool-pump source_down reason=reauth_required` | The Pentair session is dead or the password was rejected | Set `PENTAIR_PASSWORD` in `.envrc`, `make install-services` |
+| `heat-pump source_down reason=auth_failed` | Aqua Temp rejected the login | Fix `AQUATEMP_PASSWORD`, `make install-services` |
 | `source_down reason=connect_failed` / `api_error` | Vendor cloud unreachable; retrying on its own | Nothing, unless it lasts |
 | `sample FAILED ... TIMED OUT` | No valid heat pump reading within 5 min (pump and heat pump were still restored) | One-off: ignore. Every hour: `Gorai`'s speed may be too low for the heat pump's flow switch |
 | `sampler sample_skipped reason=...` | A sample did not run (device unavailable, or one already running) | Usually transient |
-| `no ... messages for ...` | A device, or the robot itself (`clock tick`), went quiet | `make stack-status`, `make stack-logs` |
-| `lost the NATS bus` | The stack's NATS is down or restarting | `make stack-status` |
+| `no ... messages for ...` | A device, or the robot itself (`clock tick`), went quiet | `make host-status`, `make host-logs` |
+| `lost the NATS bus` | The host's NATS is down or restarting | `make host-status` |
 
+The logins reach the host only through `make install-services` (`/etc/gorai-pool/env`);
+`make deploy` copies just the binary and `robot.json`.
+
+## Local testing (Docker)
+
+Docker is only for trying things on a dev machine; never run it on the pool host as well,
+or two robots drive the same pump. `compose.yaml` runs the same three pieces locally:
+
+```bash
+make stack-up             # build the robot image and start NATS, VictoriaMetrics and the robot
+make watch                # live view of the local bus
+make stack-status         # containers, recorder health, latest value of every series
+make stack-logs           # follow the robot's own log
+make stack-down           # stop (data stays in ./data)
+```
+
+Or just the bus and the database in Docker, with the robot from `go build`:
+
+```bash
+make nats-up              # NATS (JetStream) on :4222, data in ./data/nats
+make vm-up                # VictoriaMetrics on :8428, data in ./data/vm
+make run                  # reads .envrc; connects to NATS_URL; dashboard on :10101
+```
+
+- The local stack restarts on failure but not at boot: start it when you need it.
 - Data lives in `POOL_DATA_DIR` (`./data/nats`, `./data/vm`). Every container runs as
   `POOL_UID:POOL_GID`, so those files stay yours.
 - The robot mounts `~/.config/pentair` (the `pentair` CLI's session cache), so with a live
   session the Pentair password can stay empty.
-- Host ports are in `.envrc`: NATS `4222`, NATS monitor `8222` (localhost only),
-  VictoriaMetrics `8428`, dashboard `10101` (localhost only). The robot reaches NATS over
-  the stack's own network, so the NATS host port only matters for tools on the host.
+- Host ports are in `.envrc`: NATS `NATS_PORT`, NATS monitor `8222` (localhost only),
+  VictoriaMetrics `8428`, dashboard `10101` (localhost only).
 - `.envrc` is never copied into the image (`.dockerignore`). It is direnv-compatible
   (`direnv allow`), but the `make` targets read it directly, so direnv is optional.
-
-## Quick start: on the host
-
-```bash
-make nats-up                        # external NATS bus (JetStream) on :4222, data in ./data/nats
-make vm-up                          # VictoriaMetrics in Docker on :8428, data in ./data/vm
-make run                            # reads .envrc; connects to NATS_URL; dashboard on :10101
-```
+- **The local robot drives the real pump and heat pump** (same Pentair and Aqua Temp
+  accounts). Stop the pool host's robot first, or point the local one at test devices.
 
 ## Looking at the data
 
-Open **vmui** at <http://localhost:8428/vmui> and try:
+Open **vmui** at <http://nano1:8428/vmui> (or <http://localhost:8428/vmui> locally) and try:
 
 ```promql
 pool_pump_power_w                         # pump power, W
@@ -147,7 +159,7 @@ every hour (`at_minute`) the `sampler` service takes a sample:
   4. Stop `Gorai`, then turn the heat pump back on if it was on before.
 
 Cleanup (step 4) always runs, even if a step fails or the robot is stopping, and is
-retried; the robot container gets a 3-minute stop grace period for it. A marker in
+retried; the systemd unit gives it a 3-minute stop timeout. A marker in
 NATS JetStream KV records a sample in progress, so after a crash the robot finishes
 the cleanup on its next start. If the heat pump's state can't be read, no forced sample
 runs (it could not be restored correctly).
@@ -388,18 +400,15 @@ script there under sudo and deletes the directory afterwards. The script:
 - installs the robot under `/opt/gorai-pool`, owned by your ssh user. A sudoers drop-in
   lets that user start, stop and restart `gorai-pool` without a password, and it is
   added to `systemd-journal`. That is what lets `make deploy` work without a password;
-- stops and removes any `make stack-up` containers (compose project `gorai-pool`), so
-  only one robot ever drives the pump. The robot gets 3 minutes to finish a sample;
-- chowns the existing data in `DATA_DIR` to `gorai`. Point `GORAI_POOL_DATA_DIR` at the
-  compose stack's `POOL_DATA_DIR` to keep its JetStream state (filtration time, swim
-  overrides) and metrics;
+- chowns any existing data in `DATA_DIR` to `gorai`, so data copied from another host
+  (JetStream state: filtration time, swim overrides; metrics) is picked up;
 - seeds the robot's Pentair session from `~/.config/pentair/tokens.json` if it has none.
 
 It is safe to re-run: it restarts only what changed. Its settings are listed at the top.
 `INSTALL_ENV="VM_RETENTION=5y"` passes extra ones. It can also be run on the host
 itself: `sudo ROBOT_BIN=... ROBOT_CONFIG=... ROBOT_ENV=... ./install-services.sh`.
-These native services need no Docker, so they work on an overlayfs-root board without
-`make docker-fix` ([docs/docker-storage.md](docs/docker-storage.md)).
+Make sure no other robot (another host, or a local `make stack-up`) is running against
+the same pump and heat pump.
 
 `make build-cross` (or `make build-arm64`) only builds `bin/gorai-pool-linux-$GORAI_POOL_CPU`,
 to run the robot by hand elsewhere: `./gorai-pool-linux-arm64 run robot.json` with

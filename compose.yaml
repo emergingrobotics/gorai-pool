@@ -1,9 +1,9 @@
-# Dev/test stack: a separate NATS bus, VictoriaMetrics, and the robot. The pool
-# host runs the same stack under systemd instead (make install-services / deploy);
-# installing that removes these containers there.
+# LOCAL TESTING ONLY: a separate NATS bus, VictoriaMetrics, and the robot on a
+# dev machine. The pool host runs the stack as systemd services instead (make
+# install-services / deploy); never run both, or two robots drive the same pump.
 #
 #   cp .envrc.example .envrc  # fill in the Pentair / Aqua Temp logins
-#   make stack-up           # build and start everything (restarts on failure)
+#   make stack-up           # build and start everything (restarts on failure, not at boot)
 #   make stack-status       # what is being recorded
 #
 # Data lives under POOL_DATA_DIR (default ./data: nats/ and vm/) and survives
@@ -22,7 +22,7 @@ services:
       - "127.0.0.1:${NATS_MONITOR_PORT:-8222}:8222"
     volumes:
       - ${POOL_DATA_DIR:-./data}/nats:/data
-    restart: unless-stopped
+    restart: on-failure
 
   victoriametrics:
     image: victoriametrics/victoria-metrics:v1.110.0
@@ -34,7 +34,7 @@ services:
       - "${VM_PORT:-8428}:8428"
     volumes:
       - ${POOL_DATA_DIR:-./data}/vm:/storage
-    restart: unless-stopped
+    restart: on-failure
 
   robot:
     build: .
@@ -55,4 +55,4 @@ services:
     # A stop mid-sample must leave time to stop the pump program and turn the
     # heat pump back on (the default 10s is not enough).
     stop_grace_period: 3m
-    restart: unless-stopped
+    restart: on-failure
