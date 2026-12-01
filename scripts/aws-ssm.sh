@@ -20,8 +20,9 @@ iid=$(aws_ ec2 describe-instances \
 [ -n "$iid" ] && [ "$iid" != None ] || { echo "no running instance named $NAME" >&2; exit 1; }
 
 params=$(jq -cn --args '{commands: $ARGS.positional}' "$@")
+comment=$(printf '%s' "$1" | tr '\n' ' ' | cut -c1-80) # SSM: one line, <= 100 chars
 cid=$(aws_ ssm send-command --instance-ids "$iid" --document-name AWS-RunShellScript \
-	--comment "gorai-pool: ${1:0:90}" --timeout-seconds "$TIMEOUT" \
+	--comment "gorai-pool: $comment" --timeout-seconds "$TIMEOUT" \
 	--parameters "$params" --query Command.CommandId --output text)
 
 status=Pending

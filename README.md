@@ -80,8 +80,9 @@ doubles as a dev box. **Every step is explicit; nothing starts the robot on its 
 
 ```bash
 make aws-env       # PENTAIR_*/AQUATEMP_* from .envrc -> SSM SecureString /er/pool/gorai-pool-env
-make aws-publish   # copy this release (arm64 binary, robot.json, installer) to
-                   # s3://er-gorai-pool-<account>/release/. Installs nothing.
+make aws-publish   # build the committed HEAD (clean export, GOWORK=off; uncommitted work is
+                   # never published) and copy it (arm64 binary, robot.json, installer,
+                   # VERSION) to s3://er-gorai-pool-<account>/release/. Installs nothing.
 make aws-install   # er-pool installs the published release + logins (via SSM). Never starts,
                    # stops, enables or disables the robot; a running robot is restarted only
                    # if the release changed it.

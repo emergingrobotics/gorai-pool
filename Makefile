@@ -165,12 +165,22 @@ aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins from .envrc in SSM (POOL_
 		--value "file://$$f" --query Version --output text >/dev/null && \
 	echo "logins stored in SSM $(POOL_ENV_PARAMETER) ($$(cut -d= -f1 "$$f" | tr '\n' ' '))"
 
-aws-publish: build-arm64 ## AWS: copy this release (arm64 binary, robot.json, installer) to S3; installs nothing
-	@b=$(POOL_BUCKET); \
-	$(AWS_POOL) s3 cp --quiet $(BINARY)-linux-arm64 s3://$$b/release/gorai-pool && \
-	$(AWS_POOL) s3 cp --quiet $(ROBOT_CONFIG) s3://$$b/release/robot.json && \
-	$(AWS_POOL) s3 cp --quiet scripts/install-services.sh s3://$$b/release/install-services.sh && \
-	echo "published $$(git describe --always --dirty) to s3://$$b/release/ (make aws-install to install it)"
+# Releases are built from the committed HEAD only: a clean export per commit in
+# bin/aws-release/<sha>/ (GOWORK=off: tagged dependencies, never the workspace's
+# local checkouts), so uncommitted work in this checkout is never published.
+aws-publish: ## AWS: build the committed HEAD and copy it (binary, robot.json, installer, VERSION) to S3; installs nothing
+	@sha=$$(git rev-parse HEAD); v=$$(git describe --always); d=bin/aws-release/$$sha; \
+	if [ ! -f "$$d/gorai-pool" ]; then \
+		mkdir -p "$$d" && git archive "$$sha" | tar -x -C "$$d" && \
+		(cd "$$d" && GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o gorai-pool .) || exit 1; \
+	fi; \
+	echo "$$v" > "$$d/VERSION"; \
+	b=$(POOL_BUCKET); \
+	for f in gorai-pool robot.json scripts/install-services.sh VERSION; do \
+		$(AWS_POOL) s3 cp --quiet "$$d/$$f" "s3://$$b/release/$$(basename $$f)" || exit 1; \
+	done; \
+	echo "published $$v (committed HEAD) to s3://$$b/release/ (make aws-install to install it)"; \
+	[ -z "$$(git status --porcelain)" ] || echo "note: uncommitted changes in this checkout are NOT in the release"
 
 aws-install: ## AWS: er-pool installs the release from S3 + logins from SSM (never starts/stops the robot)
 	@$(AWS_SSM) /opt/bootstrap/install-gorai-pool.sh
@@ -186,7 +196,8 @@ aws-stop: ## AWS: stop and disable the robot on er-pool (stays off across reboot
 aws-status: ## AWS: robot, NATS, VictoriaMetrics, ZeroTier and the dev bootstrap on er-pool (via SSM)
 	@$(AWS_SSM) 'for u in gorai-pool nats-server victoriametrics zerotier-one er-dev-bootstrap; do printf "%-17s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done' \
 		'zerotier-cli listnetworks | tail -n +2'
-	@echo "published release (s3):"; $(AWS_POOL) s3 ls s3://$(POOL_BUCKET)/release/ | sed 's/^/  /'
+	@b=$(POOL_BUCKET); echo "published release: $$($(AWS_POOL) s3 cp --quiet s3://$$b/release/VERSION - 2>/dev/null || echo none)"; \
+	$(AWS_POOL) s3 ls s3://$$b/release/ | sed 's/^/  /'
 
 clean: ## Remove build output
 	rm -rf bin/
