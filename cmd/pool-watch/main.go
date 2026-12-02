@@ -187,8 +187,26 @@ func heat(v map[string]any) string {
 	}
 	s := fmt.Sprintf("heat %s %v/%v  %s  air %s  target %s  compressor %s",
 		power, v["mode"], v["state"], water, temp(v["ambient_temp_c"]), temp(v["target_temp_c"]), onOff(v["compressor_running"]))
+	s += compressor(v)
 	if v["fault"] == true {
 		s += "  " + paint("31", fmt.Sprintf("FAULT %v", v["faults"]))
+	}
+	return s
+}
+
+// compressor is the compressor speed as the app shows it: output frequency as a
+// share of the maximum for the current direction, e.g. " 82% (70/85 Hz)".
+// Empty when the compressor is stopped or the heat pump does not report it.
+func compressor(v map[string]any) string {
+	pct, ok := v["compressor_speed_pct"].(float64)
+	if !ok || v["compressor_running"] != true {
+		return ""
+	}
+	s := fmt.Sprintf(" %.0f%%", pct)
+	if hz, ok := v["compressor_freq_hz"].(float64); ok {
+		if max, ok := v["compressor_max_freq_hz"].(float64); ok {
+			s += fmt.Sprintf(" (%.0f/%.0f Hz)", hz, max)
+		}
 	}
 	return s
 }
