@@ -359,7 +359,7 @@ func TestNextWindowStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	th := &Thermostat{cfg: c}
+	th := &Thermostat{cfg: c, swim: c.swim}
 	for _, tc := range []struct{ now, want string }{
 		{"2026-12-02T06:00:00-06:00", "2026-12-02T09:00:00-06:00"},
 		{"2026-12-02T09:30:00-06:00", "2026-12-02T14:00:00-06:00"},

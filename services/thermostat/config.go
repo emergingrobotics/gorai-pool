@@ -47,6 +47,8 @@ type config struct {
 	preheatMax    time.Duration // never start more than this before a window
 
 	hpttC float64 // heat pump target, °C, kept set on the heat pump (0 = leave it alone)
+
+	enabled bool // false = hands-off: command no equipment, hold the heat pump off
 }
 
 // window is a daily time range in local time, [start, end) in minutes after
@@ -138,6 +140,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 		startCooldown:      10 * time.Minute,
 		maxSampleAge:       90 * time.Minute,
 		heatRateF:          0.45,
+		enabled:            true,
 		preheatMargin:      1.2,
 		preheatMax:         6 * time.Hour,
 	}
@@ -250,18 +253,10 @@ func parseConfig(conf map[string]any) (*config, error) {
 		}
 		c.restartMarginF = m
 	}
-	switch v := conf["preheat"].(type) {
-	case nil:
-	case bool:
-		c.preheat = v
-	case string: // RDL ${VAR} substitutions arrive as strings
-		b, err := strconv.ParseBool(v)
-		if err != nil && v != "" {
-			return nil, fmt.Errorf("preheat %q: want true or false", v)
+	for key, dst := range map[string]*bool{"preheat": &c.preheat, "enabled": &c.enabled} {
+		if err := boolean(conf[key], dst); err != nil {
+			return nil, fmt.Errorf("%s: %w", key, err)
 		}
-		c.preheat = b
-	default:
-		return nil, fmt.Errorf("preheat: want true or false")
 	}
 	for key, dst := range map[string]*float64{"heat_rate_f_per_h": &c.heatRateF, "preheat_margin": &c.preheatMargin} {
 		if f, ok, err := number(conf[key]); err != nil {
@@ -331,4 +326,33 @@ func number(v any) (float64, bool, error) {
 	return 0, false, fmt.Errorf("%v is not a number", v)
 }
 
+// boolean reads a JSON boolean or a "true"/"false" string into dst; absent or
+// "" leaves dst as it is.
+func boolean(v any, dst *bool) error {
+	switch x := v.(type) {
+	case nil:
+	case bool:
+		*dst = x
+	case string: // RDL ${VAR} substitutions arrive as strings
+		if x == "" {
+			return nil
+		}
+		b, err := strconv.ParseBool(x)
+		if err != nil {
+			return fmt.Errorf("%q: want true or false", x)
+		}
+		*dst = b
+	default:
+		return fmt.Errorf("want true or false")
+	}
+	return nil
+}
+
 func fToC(f float64) float64 { return (f - 32) * 5 / 9 }
+
+// CheckConfig reports whether conf (a thermostat's RDL attributes) is valid,
+// with the same rules the service applies when it starts.
+func CheckConfig(conf map[string]any) error {
+	_, err := parseConfig(conf)
+	return err
+}

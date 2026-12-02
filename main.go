@@ -9,6 +9,9 @@
 package main
 
 import (
+	"fmt"
+	"os"
+
 	// Embed the time-zone database so the clock's timezone works in minimal
 	// containers (distroless) and on boards without /usr/share/zoneinfo.
 	_ "time/tzdata"
@@ -46,6 +49,16 @@ import (
 )
 
 func main() {
+	// gorai-pool check-config robot.json: the pool services' own settings
+	// checks (gorai's validate checks only the file's shape).
+	if len(os.Args) == 3 && os.Args[1] == "check-config" {
+		if err := checkConfig(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(os.Args[2] + ": settings valid")
+		return
+	}
 	serveMetrics()
 	gorai.Run()
 }

@@ -252,7 +252,8 @@ energy. The thermostat:
    `min_filter_hours` (1; `0` stops at once) today, in the robot's `timezone`. Until then it
    publishes `stop_deferred` and the heat pump keeps heating past PTT. Run time is
    counted from the pump's readings and kept in NATS KV across restarts.
-4. Never turns the heat pump on or off (only its target, above), and leaves the sampler's forced sample (and its
+4. Never turns the heat pump on or off (only its target, above) except to hold it off while
+   the robot is switched off (below), and leaves the sampler's forced sample (and its
    `Gorai` program) alone. After a stop it waits `stop_cooldown` (3m) before trying
    again.
 
@@ -330,12 +331,48 @@ State is published every minute on `gorai.pool.thermostat.data` and recorded as
 `hptt_changed`. `get_state` also returns `swim_windows` (today's) and `swim_override`.
 `pool-watch` shows a `TH` line when its state changes.
 
-Change PTT or HPTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; edit `ptt_f` / `hptt_c` in `robot.json` to keep it):
+Change PTT, HPTT or every day's swimming windows without a restart, with the
+[nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; edit `ptt_f` /
+`hptt_c` / `swim_windows` in `robot.json` to keep it; the [web site](web/VISION.md) does both):
 
 ```bash
 nats req gorai.pool.thermostat.command '{"command":"set_ptt","f":86}'
 nats req gorai.pool.thermostat.command '{"command":"set_hptt","c":36}'   # 0 = leave HPTT alone
+nats req gorai.pool.thermostat.command '{"command":"set_swim_windows","windows":["14:00-18:00"]}'
 nats req gorai.pool.thermostat.command '{"command":"get_state"}'
+```
+
+### Robot on/off
+
+`"enabled": false` on the thermostat and the sampler (or `set_enabled` live, on both) makes
+the robot **hands-off**: it keeps reading, recording and alerting, but commands no equipment.
+
+- The thermostat starts and stops nothing. If its own heating run is on, it stops it first
+  (`robot_disabled`, once filtration is met).
+- It **holds the heat pump off**: saves its power state (KV `hold_hp_was_on`), switches it
+  off (`heat_pump_held_off`), and off again if someone turns it on in the app (at most
+  every 5 minutes). The heat pump target is left alone.
+- The sampler takes no forced samples (`sample_skipped`, reason `disabled`; `sample_now`
+  is refused); an observed sample while a schedule runs the pump is still recorded.
+- Enabling restores the heat pump's power as it was (not during a sample), and the
+  thermostat and sampler carry on.
+- State: `thermostat_enabled`, `thermostat_heat_pump_held_off`. Alerts: `SamplesFailing`
+  and `PumpRunningInNoSwimWindow` are quiet while disabled; `HeatPumpHeatingWhileRobotOff`
+  fires if the heat pump heats for 15m anyway.
+
+```bash
+nats req gorai.pool.thermostat.command '{"command":"set_enabled","enabled":false}'
+nats req gorai.pool.sampler.command '{"command":"set_enabled","enabled":false}'
+```
+
+### Checking settings
+
+`gorai validate` checks only the shape of `robot.json`. `gorai-pool check-config robot.json`
+also runs the thermostat's and sampler's own settings checks (the ones they apply at
+start-up), so a bad value is caught before a restart:
+
+```bash
+./gorai-pool validate robot.json && ./gorai-pool check-config robot.json
 ```
 
 ## Heating

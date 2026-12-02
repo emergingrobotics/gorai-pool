@@ -77,7 +77,7 @@ func (t *Thermostat) nextWindowStartLocked(now time.Time) (time.Time, bool) {
 // no reading or window, or the pool is warm enough (above the swim-window
 // restart point). Caller holds mu.
 func (t *Thermostat) planLocked(now time.Time) (p preheatPlan, ok bool) {
-	if !t.cfg.preheat || t.poolC == nil {
+	if !t.cfg.preheat || !t.enabled || t.poolC == nil {
 		return p, false
 	}
 	readyBy, ok := t.nextWindowStartLocked(now)

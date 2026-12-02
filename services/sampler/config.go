@@ -3,6 +3,7 @@ package sampler
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -36,6 +37,10 @@ type config struct {
 	sampleOnStart bool
 	startupWait   time.Duration
 	startupPoll   time.Duration
+
+	// enabled false = hands-off: no forced samples (observed ones still are
+	// recorded, they command nothing).
+	enabled bool
 }
 
 func parseConfig(conf map[string]any) (*config, error) {
@@ -53,6 +58,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 		sampleOnStart:   true,
 		startupWait:     10 * time.Minute,
 		startupPoll:     15 * time.Second,
+		enabled:         true,
 	}
 	for _, key := range []string{"robot_id", "namespace", "robot_name"} {
 		if s, _ := conf[key].(string); s != "" {
@@ -88,12 +94,20 @@ func parseConfig(conf map[string]any) (*config, error) {
 	str("pump_subject", &c.pumpSubject)
 	str("heat_pump_subject", &c.heatPumpSubject)
 
-	if v, ok := conf["sample_on_start"]; ok {
-		b, ok := v.(bool)
-		if !ok {
-			return nil, fmt.Errorf("sample_on_start must be true or false")
+	for key, dst := range map[string]*bool{"sample_on_start": &c.sampleOnStart, "enabled": &c.enabled} {
+		switch v := conf[key].(type) {
+		case nil:
+		case bool:
+			*dst = v
+		case string: // RDL ${VAR} substitutions arrive as strings
+			b, err := strconv.ParseBool(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s must be true or false", key)
+			}
+			*dst = b
+		default:
+			return nil, fmt.Errorf("%s must be true or false", key)
 		}
-		c.sampleOnStart = b
 	}
 	if v, ok := conf["at_minute"]; ok {
 		n, ok := v.(float64)
@@ -124,4 +138,11 @@ func parseConfig(conf map[string]any) (*config, error) {
 		return nil, fmt.Errorf("heat_pump_refresh must be at least 30s (the heat pump's minimum poll interval)")
 	}
 	return c, nil
+}
+
+// CheckConfig reports whether conf (a sampler's RDL attributes) is valid, with
+// the same rules the service applies when it starts.
+func CheckConfig(conf map[string]any) error {
+	_, err := parseConfig(conf)
+	return err
 }

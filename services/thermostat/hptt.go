@@ -44,7 +44,7 @@ func (t *Thermostat) checkHPTTLocked(m map[string]any, now time.Time) {
 		return
 	}
 	t.hpTargetC = &got
-	if online, ok := m["online"].(bool); t.hpttC <= 0 || ok && !online {
+	if online, ok := m["online"].(bool); t.hpttC <= 0 || !t.enabled || ok && !online {
 		return
 	}
 	if math.Abs(got-t.hpttC) <= hpttTol || t.hpttSetting || now.Sub(t.hpttLastTry) < hpttRetry {

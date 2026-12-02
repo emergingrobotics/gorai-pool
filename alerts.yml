@@ -54,6 +54,7 @@ groups:
         expr: >-
           (max_over_time(sample_ok[150m]) < 1 or absent_over_time(sample_ok[150m]))
           and on() max(node_systemd_unit_state{name="gorai-pool.service",state="active"}) == 1
+          and on() max(thermostat_enabled) == 1
         for: 10m
         labels: { severity: warning }
         annotations:
@@ -112,10 +113,19 @@ groups:
         expr: >-
           thermostat_in_no_swim_window == 1 and thermostat_pump_running == 1
           and thermostat_filter_met == 1 and thermostat_preheating == 0
+          and thermostat_enabled == 1
         for: 30m
         labels: { severity: warning }
         annotations:
           summary: "the pump has run 30m in the no-swim window after filtration was met: the thermostat's stop is not working"
+
+      - alert: HeatPumpHeatingWhileRobotOff
+        expr: >-
+          max(heat_pump_compressor_running) == 1 and on() max(thermostat_enabled) == 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "the robot is switched off but the heat pump has been heating for 15m: holding it off is not working"
 
       - alert: PoolOverTarget
         expr: >-

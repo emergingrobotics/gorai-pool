@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -380,5 +381,39 @@ func waitFor(t *testing.T, cond func() bool) {
 			t.Fatal("timed out")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestDisabledTakesNoForcedSample(t *testing.T) {
+	h := newHarness(t, &world{heatOn: true, flows: true}, map[string]any{"enabled": false})
+	h.start(t)
+	h.s.SampleOnce(context.Background(), "schedule")
+	if got := h.w.commands(); len(got) != 0 {
+		t.Fatalf("commands = %q, want none while disabled", got)
+	}
+	if ev := h.events.Wait(t, 1)[0]; ev["kind"] != "sample_skipped" || ev["reason"] != "disabled" {
+		t.Fatalf("event = %v", ev)
+	}
+	msg, err := h.nc.Request("gorai.pool.sampler.command", []byte(`{"command":"sample_now"}`), 2*time.Second)
+	if err != nil || !strings.Contains(string(msg.Data), `"error"`) {
+		t.Fatalf("sample_now while disabled = %s, %v", msg.Data, err)
+	}
+
+	msg, err = h.nc.Request("gorai.pool.sampler.command", []byte(`{"command":"set_enabled","enabled":true}`), 2*time.Second)
+	if err != nil || string(msg.Data) != `{"enabled":true,"status":"ok"}` {
+		t.Fatalf("set_enabled = %s, %v", msg.Data, err)
+	}
+	h.s.SampleOnce(context.Background(), "schedule")
+	if got := h.w.commands(); len(got) != 4 {
+		t.Fatalf("commands = %q, want a forced sample once enabled", got)
+	}
+}
+
+func TestDisabledStillRecordsObservedSample(t *testing.T) {
+	h := newHarness(t, &world{running: true, heatOn: true}, map[string]any{"enabled": "false"})
+	h.start(t)
+	h.s.SampleOnce(context.Background(), "schedule")
+	if r := h.results.Wait(t, 1)[0]; r["mode"] != "observed" {
+		t.Fatalf("result = %v", r)
 	}
 }

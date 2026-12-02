@@ -46,7 +46,8 @@
 //     and saved in NATS JetStream KV, so a restart does not reset it.
 //   - The sampler's forced sample (its program, or between its sample_started
 //     and sample_done/sample_incomplete events) is never interfered with.
-//   - The heat pump's power is never touched. Its target is left alone unless
+//   - The heat pump's power is never touched, except to hold it off while the
+//     robot is disabled (enabled: false; enabled.go). Its target is left alone unless
 //     hptt_c is set; then it is kept at hptt_c (set_temperature whenever a
 //     reading shows another target, at most every 10 minutes). hptt_c must be
 //     above PTT.
@@ -61,7 +62,10 @@
 // {"command":"clear_swim_today"}, and {"command":"preheat_today","set":false}
 // (no pre-heating for the rest of today; "set":true undoes it), and
 // {"command":"set_hptt","c":40} (the heat pump target until restart; 0 = leave
-// it alone).
+// it alone), {"command":"set_enabled","enabled":false} (hands-off, see
+// enabled.go) and {"command":"set_swim_windows","windows":["14:00-18:00"]}
+// (every day's swimming windows, until restart; swim_windows in the config
+// keeps them).
 package thermostat
 
 import (
@@ -109,38 +113,47 @@ type Thermostat struct {
 
 	dataSubject, eventSubject, commandSubject string
 
-	mu            sync.Mutex
-	pttF          float64
-	pumpRunning   bool
-	pumpProgram   string
-	pumpAt        time.Time // ts of the last pump reading
-	flowSince     time.Time // ts of the first running-with-flow reading of this run
-	day           string    // local date filterTime counts for
-	filterTime    time.Duration
-	poolC         *float64 // last trusted pool temperature
-	poolAt        time.Time
-	reached       bool // last trusted reading was at or above PTT
-	samplerSince  time.Time
-	stopping      bool
-	lastStop      time.Time
-	deferredOnRun bool // stop_deferred is published once per run, not per reading
-	starting      bool
-	lastStart     time.Time
-	ownRun        bool      // the current run was started by the thermostat to heat (saved as runKey)
-	runKind       string    // kindHeat or kindPreheat, while ownRun
-	readyBy       time.Time // kindPreheat: the swimming window start it heats for
-	runFirstC     float64   // first and last trusted pool readings of our run (rate learning)
-	runFirstAt    time.Time
-	runLastC      float64
-	runLastAt     time.Time
-	learnedRate   float64  // °F/h learned from our runs (0 = none yet)
-	skipDay       string   // local date pre-heating is skipped (preheat_today false)
-	swimDay       string   // local date swimToday applies to ("" = no override)
-	swimToday     []window // that day's swimming windows, in place of cfg.swim
-	hpttC         float64  // heat pump target to keep (0 = leave it alone)
-	hpTargetC     *float64 // heat pump target as last reported
-	hpttSetting   bool
-	hpttLastTry   time.Time
+	mu             sync.Mutex
+	pttF           float64
+	pumpRunning    bool
+	pumpProgram    string
+	pumpAt         time.Time // ts of the last pump reading
+	flowSince      time.Time // ts of the first running-with-flow reading of this run
+	day            string    // local date filterTime counts for
+	filterTime     time.Duration
+	poolC          *float64 // last trusted pool temperature
+	poolAt         time.Time
+	reached        bool // last trusted reading was at or above PTT
+	samplerSince   time.Time
+	stopping       bool
+	lastStop       time.Time
+	deferredOnRun  bool // stop_deferred is published once per run, not per reading
+	starting       bool
+	lastStart      time.Time
+	ownRun         bool      // the current run was started by the thermostat to heat (saved as runKey)
+	runKind        string    // kindHeat or kindPreheat, while ownRun
+	readyBy        time.Time // kindPreheat: the swimming window start it heats for
+	runFirstC      float64   // first and last trusted pool readings of our run (rate learning)
+	runFirstAt     time.Time
+	runLastC       float64
+	runLastAt      time.Time
+	learnedRate    float64  // °F/h learned from our runs (0 = none yet)
+	skipDay        string   // local date pre-heating is skipped (preheat_today false)
+	swimDay        string   // local date swimToday applies to ("" = no override)
+	swimToday      []window // that day's swimming windows, in place of swim
+	swim           []window // every day's swimming windows (cfg.swim; set_swim_windows changes it)
+	hpttC          float64  // heat pump target to keep (0 = leave it alone)
+	hpTargetC      *float64 // heat pump target as last reported
+	hpttSetting    bool
+	hpttLastTry    time.Time
+	enabled        bool  // robot control on (see enabled.go)
+	hpPower        *bool // heat pump power as last reported
+	hpOnline       bool
+	hpWasOn        *bool // heat pump power before the robot was disabled (nil = nothing to restore)
+	hpPowerSetting bool
+	hpPowerLastTry time.Time
+	holdSave       bool // hpWasOn changed: saveHold writes it
+	holdSavedAt    time.Time
 
 	kv     jetstream.KeyValue // nil when JetStream is unavailable
 	subs   []*nats.Subscription
@@ -152,6 +165,7 @@ type Thermostat struct {
 	savedRun  string     // runKey's value as last read or written ("" = none)
 
 	rateSaveMu sync.Mutex // serialises saveRate, like runSaveMu
+	holdSaveMu sync.Mutex // serialises saveHold
 	savedRate  string
 }
 
@@ -164,7 +178,7 @@ func New(ctx context.Context, deps registry.Dependencies, conf registry.Config) 
 	if deps == nil {
 		return nil, fmt.Errorf("thermostat: no dependencies")
 	}
-	t := &Thermostat{cfg: cfg, logger: slog.Default(), now: time.Now, pttF: cfg.pttF}
+	t := &Thermostat{cfg: cfg, logger: slog.Default(), now: time.Now, pttF: cfg.pttF, enabled: cfg.enabled, swim: cfg.swim}
 	if v, err := deps.Get("logger"); err == nil {
 		if l, ok := v.(*slog.Logger); ok {
 			t.logger = l
@@ -230,6 +244,7 @@ func (t *Thermostat) Start(ctx context.Context) error {
 	t.loadSwim(ctx)
 	t.loadRun(ctx)
 	t.loadPreheat(ctx)
+	t.loadHold(ctx)
 
 	handlers := []struct {
 		subject string
@@ -253,12 +268,12 @@ func (t *Thermostat) Start(ctx context.Context) error {
 		t.mu.Unlock()
 	}
 	t.mu.Lock()
-	today := fmt.Sprint(t.swimLocked(t.now()))
+	today, every := fmt.Sprint(t.swimLocked(t.now())), fmt.Sprint(t.swim)
 	t.mu.Unlock()
 	t.logger.Info("thermostat started", "ptt_f", t.cfg.pttF, "min_filter_hours", t.cfg.minFilter.Hours(),
-		"swim_windows", fmt.Sprint(t.cfg.swim), "swim_windows_today", today, "no_swim_windows", fmt.Sprint(t.cfg.noSwim),
+		"swim_windows", every, "swim_windows_today", today, "no_swim_windows", fmt.Sprint(t.cfg.noSwim),
 		"heat_program", t.cfg.heatProgram, "restart_margin_f", t.cfg.restartMarginF,
-		"preheat", t.cfg.preheat, "preheat_max", t.cfg.preheatMax.String(), "hptt_c", t.cfg.hpttC)
+		"preheat", t.cfg.preheat, "preheat_max", t.cfg.preheatMax.String(), "hptt_c", t.cfg.hpttC, "enabled", t.cfg.enabled)
 	return nil
 }
 
@@ -321,6 +336,12 @@ func (t *Thermostat) onHeat(m map[string]any) {
 	now := t.now()
 	if !ts.IsZero() && now.Sub(ts) <= t.cfg.maxReadingAge {
 		t.checkHPTTLocked(m, now)
+		if p, ok := m["power"].(bool); ok {
+			t.hpPower = &p
+			online, known := m["online"].(bool)
+			t.hpOnline = !known || online
+			t.holdLocked(now)
+		}
 	}
 	switch {
 	case !ok || ts.IsZero() || now.Sub(ts) > t.cfg.maxReadingAge:
@@ -376,7 +397,7 @@ func (t *Thermostat) swimLocked(now time.Time) []window {
 	if t.swimDay != "" && t.swimDay == t.dayOf(now) {
 		return t.swimToday
 	}
-	return t.cfg.swim
+	return t.swim
 }
 
 // checkSwimToday validates a one-day override: windows within the day (none
@@ -425,22 +446,31 @@ func (t *Thermostat) evaluateLocked() {
 		if t.pumpProgram != "" && t.pumpProgram == t.cfg.samplerProgramName {
 			return // the sampler stops its own program
 		}
-		// Our pre-heat, still wanted, carries on through a no-swim window and
-		// outside swimming windows until its window starts.
-		preheating := t.preheatingLocked(now)
-		keep := preheating && t.preheatWantedLocked(now)
 		var reason string
-		switch {
-		case t.reachedThisRunLocked(now):
-			reason = "ptt_reached"
-		case preheating && !keep:
-			reason = "preheat_cancelled"
-		case win == "no_swim" && !keep:
-			reason = "no_swim_window"
-		case t.ownRun && win != "swim" && !keep:
-			reason = "swim_window_ended"
-		default:
-			return
+		if !t.enabled {
+			// Hands-off: only our own run is stopped, so the robot never
+			// leaves the pump running on its behalf.
+			if !t.ownRun {
+				return
+			}
+			reason = reasonDisable
+		} else {
+			// Our pre-heat, still wanted, carries on through a no-swim window and
+			// outside swimming windows until its window starts.
+			preheating := t.preheatingLocked(now)
+			keep := preheating && t.preheatWantedLocked(now)
+			switch {
+			case t.reachedThisRunLocked(now):
+				reason = "ptt_reached"
+			case preheating && !keep:
+				reason = "preheat_cancelled"
+			case win == "no_swim" && !keep:
+				reason = "no_swim_window"
+			case t.ownRun && win != "swim" && !keep:
+				reason = "swim_window_ended"
+			default:
+				return
+			}
 		}
 		if now.Sub(t.lastStop) < t.cfg.stopCooldown {
 			return
@@ -469,7 +499,7 @@ func (t *Thermostat) evaluateLocked() {
 
 	// Pump off: heat in a swimming window, or pre-heat for the next one, from a
 	// recent pool reading, and only when the pump's own state is known.
-	if t.poolC == nil || t.pumpAt.IsZero() || now.Sub(t.pumpAt) > t.cfg.maxReadingAge || now.Sub(t.poolAt) > t.cfg.maxSampleAge {
+	if !t.enabled || t.poolC == nil || t.pumpAt.IsZero() || now.Sub(t.pumpAt) > t.cfg.maxReadingAge || now.Sub(t.poolAt) > t.cfg.maxSampleAge {
 		return
 	}
 	if now.Sub(t.lastStart) < t.cfg.startCooldown || now.Sub(t.lastStop) < t.cfg.stopCooldown {
@@ -591,6 +621,7 @@ func (t *Thermostat) onTick() {
 	t.saveFilter(day, ft)
 	t.saveRun() // a run that ended on a pump reading
 	t.saveRate()
+	t.saveHold()
 }
 
 func (t *Thermostat) stateLocked() map[string]any {
@@ -623,6 +654,7 @@ func (t *Thermostat) stateLocked() map[string]any {
 	}
 	t.preheatStateLocked(now, st)
 	t.hpttStateLocked(st)
+	t.enabledStateLocked(st)
 	return st
 }
 
@@ -642,6 +674,7 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 		Windows any      `json:"windows"`
 		Set     *bool    `json:"set"`
 		C       *float64 `json:"c"`
+		Enabled *bool    `json:"enabled"`
 	}
 	reply := map[string]any{"status": "ok"}
 	if err := json.Unmarshal(m.Data, &cmd); err != nil {
@@ -669,21 +702,56 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 				t.logger.Info("PTT changed", "from_f", old, "to_f", *cmd.F)
 				reply["ptt_f"] = *cmd.F
 			}
+		case "set_swim_windows":
+			reply = t.setSwimWindows(cmd.Windows)
 		case "set_swim_today", "clear_swim_today":
 			reply = t.setSwimToday(cmd.Command == "set_swim_today", cmd.Windows)
 		case "preheat_today":
 			reply = t.setPreheatToday(cmd.Set)
 		case "set_hptt":
 			reply = t.setHPTTCommand(cmd.C)
+		case "set_enabled":
+			reply = t.setEnabled(cmd.Enabled)
 		default:
 			reply = map[string]any{"status": "error", "error": fmt.Sprintf(
-				"unknown command %q (have: get_state, set_ptt, set_swim_today, clear_swim_today, preheat_today, set_hptt)", cmd.Command)}
+				"unknown command %q (have: get_state, set_ptt, set_swim_today, clear_swim_today, preheat_today, set_hptt, set_enabled, set_swim_windows)", cmd.Command)}
 		}
 	}
 	if m.Reply != "" {
 		b, _ := json.Marshal(reply)
 		_ = m.Respond(b)
 	}
+}
+
+// setSwimWindows replaces every day's swimming windows (until restart).
+func (t *Thermostat) setSwimWindows(raw any) map[string]any {
+	if raw == nil {
+		return map[string]any{"status": "error", "error": `set_swim_windows needs "windows": ["HH:MM-HH:MM", ...]`}
+	}
+	ws, err := parseWindows(raw)
+	if err != nil {
+		return map[string]any{"status": "error", "error": "windows: " + err.Error()}
+	}
+	for m := 0; m < 24*60; m++ {
+		if inAny(ws, m) && inAny(t.cfg.noSwim, m) {
+			return map[string]any{"status": "error", "error": fmt.Sprintf("windows overlap no_swim_windows at %02d:%02d", m/60, m%60)}
+		}
+	}
+	if len(ws) > 0 && t.cfg.heatProgram == "" {
+		return map[string]any{"status": "error", "error": "heat_program is not configured, so there is nothing to heat with"}
+	}
+	if len(ws) == 0 && t.cfg.preheat {
+		return map[string]any{"status": "error", "error": "preheat is on: it needs at least one swimming window"}
+	}
+	t.mu.Lock()
+	from := windowStrings(t.swim)
+	t.swim = ws
+	to := windowStrings(ws)
+	t.event("swim_windows_changed", map[string]any{"from": from, "to": to, "override": false, "every_day": true})
+	t.evaluateLocked()
+	t.mu.Unlock()
+	t.logger.Info("swimming windows for every day", "from", from, "to", to)
+	return map[string]any{"status": "ok", "swim_windows": to}
 }
 
 // setSwimToday sets (or, with set false, clears) today's swimming windows.
@@ -924,6 +992,7 @@ func (t *Thermostat) Close(ctx context.Context) error {
 	t.saveFilter(day, ft)
 	t.saveRun()
 	t.saveRate()
+	t.saveHold()
 	cancel()
 	done := make(chan struct{})
 	go func() { t.wg.Wait(); close(done) }()

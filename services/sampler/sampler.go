@@ -26,7 +26,9 @@
 //
 // Results go to gorai.<robot_id>.<name>.data (one message per sample) and
 // gorai.<robot_id>.<name>.event. Publishing {"command":"sample_now"} on
-// gorai.<robot_id>.<name>.command runs a sample immediately.
+// gorai.<robot_id>.<name>.command runs a sample immediately;
+// {"command":"set_enabled","enabled":false} stops forced samples (hands-off,
+// until restart; enabled in the config keeps it) and true resumes them.
 package sampler
 
 import (
@@ -81,6 +83,7 @@ type Sampler struct {
 
 	busy    sync.Mutex  // held for the whole of a sample
 	sampled atomic.Bool // a sample result has been published since Start
+	enabled atomic.Bool // forced samples allowed
 
 	mu     sync.Mutex
 	kv     jetstream.KeyValue // nil when JetStream is unavailable
@@ -122,6 +125,7 @@ func New(ctx context.Context, deps registry.Dependencies, conf registry.Config) 
 		}
 		*dst = d
 	}
+	s.enabled.Store(cfg.enabled)
 	s.logger = s.logger.With("service", "sampler")
 	base := fmt.Sprintf("gorai.%s.%s", cfg.robotID, cfg.name)
 	s.dataSubject, s.eventSubject, s.commandSubject = base+".data", base+".event", base+".command"
@@ -191,13 +195,25 @@ func (s *Sampler) Start(ctx context.Context) error {
 	sub, err = s.conn.Subscribe(s.commandSubject, func(m *nats.Msg) {
 		var cmd struct {
 			Command string `json:"command"`
+			Enabled *bool  `json:"enabled"`
 		}
 		_ = json.Unmarshal(m.Data, &cmd)
 		reply := map[string]any{"status": "ok"}
-		if cmd.Command == "sample_now" {
+		switch {
+		case cmd.Command == "sample_now" && !s.enabled.Load():
+			reply = map[string]any{"status": "error", "error": "the robot is disabled: no forced samples"}
+		case cmd.Command == "sample_now":
 			s.goSample(runCtx, "manual")
-		} else {
-			reply = map[string]any{"status": "error", "error": fmt.Sprintf("unknown command %q (have: sample_now)", cmd.Command)}
+		case cmd.Command == "set_enabled" && cmd.Enabled == nil:
+			reply = map[string]any{"status": "error", "error": `set_enabled needs "enabled": true or false`}
+		case cmd.Command == "set_enabled":
+			if old := s.enabled.Swap(*cmd.Enabled); old != *cmd.Enabled {
+				s.event("enabled_changed", map[string]any{"from": old, "to": *cmd.Enabled})
+				s.logger.Info("forced samples", "enabled", *cmd.Enabled)
+			}
+			reply["enabled"] = *cmd.Enabled
+		default:
+			reply = map[string]any{"status": "error", "error": fmt.Sprintf("unknown command %q (have: sample_now, set_enabled)", cmd.Command)}
 		}
 		if m.Reply != "" {
 			b, _ := json.Marshal(reply)
@@ -210,7 +226,7 @@ func (s *Sampler) Start(ctx context.Context) error {
 	}
 	s.subs = append(s.subs, sub)
 
-	s.logger.Info("sampler started", "program", s.cfg.program, "at_minute", s.cfg.atMinute, "sample_on_start", s.cfg.sampleOnStart)
+	s.logger.Info("sampler started", "program", s.cfg.program, "at_minute", s.cfg.atMinute, "sample_on_start", s.cfg.sampleOnStart, "enabled", s.cfg.enabled)
 	return nil
 }
 
@@ -267,6 +283,10 @@ func (s *Sampler) sample(ctx context.Context, trigger string) {
 	if running, _ := pr["running"].(bool); running {
 		hr, _ := s.fresh(ctx, s.heatPump)
 		s.publishResult(result{trigger: trigger, mode: "observed", started: started, pump: pr, heat: hr, ok: true})
+		return
+	}
+	if !s.enabled.Load() {
+		s.skip(trigger, "disabled", nil)
 		return
 	}
 
@@ -563,7 +583,11 @@ func (s *Sampler) publishResult(r result) {
 }
 
 func (s *Sampler) skip(trigger, reason string, err error) {
-	s.logger.Warn("sample skipped", "reason", reason, "error", err)
+	if reason == "disabled" {
+		s.logger.Info("sample skipped: robot disabled", "trigger", trigger)
+	} else {
+		s.logger.Warn("sample skipped", "reason", reason, "error", err)
+	}
 	s.event("sample_skipped", map[string]any{"reason": reason, "trigger": trigger})
 }
 

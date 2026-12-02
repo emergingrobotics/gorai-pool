@@ -18,6 +18,7 @@ type fakePump struct {
 	cmds     []string
 	programs []any // "program" of each start_program
 	temps    []any // "temp_c" of each set_temperature
+	powers   []any // "on" of each set_power
 }
 
 func (p *fakePump) DoCommand(_ context.Context, cmd map[string]any) (map[string]any, error) {
@@ -29,6 +30,9 @@ func (p *fakePump) DoCommand(_ context.Context, cmd map[string]any) (map[string]
 	}
 	if cmd["command"] == "set_temperature" {
 		p.temps = append(p.temps, cmd["temp_c"])
+	}
+	if cmd["command"] == "set_power" {
+		p.powers = append(p.powers, cmd["on"])
 	}
 	return map[string]any{"status": "ok", "confirmed": true}, nil
 }
@@ -588,7 +592,7 @@ func TestSwimTodaySurvivesRestart(t *testing.T) {
 	for k, v := range conf {
 		c[k] = v
 	}
-	v, err := New(context.Background(), natstest.Deps{"nats": h.nc, "pool-pump": h.pump}, c)
+	v, err := New(context.Background(), natstest.Deps{"nats": h.nc, "pool-pump": h.pump, "heat-pump": h.hp}, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -615,7 +619,7 @@ func (h *harness) restart(conf map[string]any) {
 	for k, v := range conf {
 		c[k] = v
 	}
-	v, err := New(context.Background(), natstest.Deps{"nats": h.nc, "pool-pump": h.pump}, c)
+	v, err := New(context.Background(), natstest.Deps{"nats": h.nc, "pool-pump": h.pump, "heat-pump": h.hp}, c)
 	if err != nil {
 		h.t.Fatal(err)
 	}
@@ -696,5 +700,27 @@ func TestYesterdaysHeatingRunIsNotRestored(t *testing.T) {
 	h.restart(swimConf())
 	if h.ownRun() {
 		t.Fatal("yesterday's heating run restored")
+	}
+}
+
+func TestSetSwimWindowsCommand(t *testing.T) {
+	h := newHarness(t, map[string]any{"heat_program": "Afternoon20", "no_swim_windows": "21:00-09:00"})
+	for _, bad := range []string{`{"command":"set_swim_windows"}`, `{"command":"set_swim_windows","windows":["20:00-22:00"]}`, `{"command":"set_swim_windows","windows":["x"]}`} {
+		if r := h.req(bad); r["status"] != "error" {
+			t.Errorf("%s = %v, want error", bad, r)
+		}
+	}
+	// A window around now: the cold pool starts heating at once.
+	if r := h.req(`{"command":"set_swim_windows","windows":["` + around(time.Now()) + `"]}`); r["status"] != "ok" {
+		t.Fatalf("set_swim_windows = %v", r)
+	}
+	h.pumpReading(-2*time.Minute, false, "")
+	h.sample(-time.Minute, 30.0)
+	h.settle()
+	if got := h.pump.commands(); len(got) != 1 || got[0] != "start_program" {
+		t.Fatalf("pump commands = %v, want start_program", got)
+	}
+	if st := h.state(); len(st["swim_windows"].([]any)) != 1 {
+		t.Fatalf("state swim_windows = %v", st["swim_windows"])
 	}
 }
