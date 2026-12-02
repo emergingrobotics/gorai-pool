@@ -29,6 +29,15 @@
 //     temperature.
 //   - Outside both: only the PTT stop applies.
 //
+// Pre-heating (preheat: true; docs/preheat.md): with the pump off and no
+// swimming window on, heat_program is started early enough that the pool
+// reaches PTT as the next swimming window opens: (PTT - pool) / heat rate x
+// preheat_margin hours before it, but never more than preheat_max before. That
+// run is not stopped by a no-swim window or for being outside a swimming
+// window until its window has started; it becomes that window's run. The rate
+// starts at heat_rate_f_per_h and is learned from the thermostat's own runs
+// (3h or longer, 1 °C or more), saved in KV.
+//
 // Safeguards:
 //
 //   - Filtration: a program is not stopped until the pump has run
@@ -46,7 +55,8 @@
 // to keep it), {"command":"set_swim_today","windows":["12:00-14:00"]} (replaces
 // swim_windows for the rest of today's local date, [] for no swimming today;
 // saved in KV so a restart keeps it, and tomorrow is back to swim_windows) and
-// {"command":"clear_swim_today"}.
+// {"command":"clear_swim_today"}, and {"command":"preheat_today","set":false}
+// (no pre-heating for the rest of today; "set":true undoes it).
 package thermostat
 
 import (
@@ -72,8 +82,8 @@ func init() {
 
 const kvBucket = "gorai_pool_thermostat"
 
-// runKey holds when the thermostat started the current heating run (RFC 3339),
-// and is deleted once that run is over. A restart in the middle of a run (a
+// runKey holds the heating run the thermostat started (JSON: started, kind,
+// ready_by for a pre-heat), and is deleted once that run is over. A restart in the middle of a run (a
 // deploy, a crash, a reboot) restores it, so the run still ends with the
 // swimming window instead of heating on until the no-swim window.
 const runKey = "heat_run"
@@ -110,7 +120,15 @@ type Thermostat struct {
 	deferredOnRun bool // stop_deferred is published once per run, not per reading
 	starting      bool
 	lastStart     time.Time
-	ownRun        bool     // the current run was started by the thermostat to heat (saved as runKey)
+	ownRun        bool      // the current run was started by the thermostat to heat (saved as runKey)
+	runKind       string    // kindHeat or kindPreheat, while ownRun
+	readyBy       time.Time // kindPreheat: the swimming window start it heats for
+	runFirstC     float64   // first and last trusted pool readings of our run (rate learning)
+	runFirstAt    time.Time
+	runLastC      float64
+	runLastAt     time.Time
+	learnedRate   float64  // °F/h learned from our runs (0 = none yet)
+	skipDay       string   // local date pre-heating is skipped (preheat_today false)
 	swimDay       string   // local date swimToday applies to ("" = no override)
 	swimToday     []window // that day's swimming windows, in place of cfg.swim
 
@@ -122,6 +140,9 @@ type Thermostat struct {
 
 	runSaveMu sync.Mutex // serialises saveRun; held before mu, never inside it
 	savedRun  string     // runKey's value as last read or written ("" = none)
+
+	rateSaveMu sync.Mutex // serialises saveRate, like runSaveMu
+	savedRate  string
 }
 
 // New builds the service. The pump component must be in the same robot.
@@ -188,6 +209,7 @@ func (t *Thermostat) Start(ctx context.Context) error {
 	t.loadFilter(ctx)
 	t.loadSwim(ctx)
 	t.loadRun(ctx)
+	t.loadPreheat(ctx)
 
 	handlers := []struct {
 		subject string
@@ -215,7 +237,8 @@ func (t *Thermostat) Start(ctx context.Context) error {
 	t.mu.Unlock()
 	t.logger.Info("thermostat started", "ptt_f", t.cfg.pttF, "min_filter_hours", t.cfg.minFilter.Hours(),
 		"swim_windows", fmt.Sprint(t.cfg.swim), "swim_windows_today", today, "no_swim_windows", fmt.Sprint(t.cfg.noSwim),
-		"heat_program", t.cfg.heatProgram, "restart_margin_f", t.cfg.restartMarginF)
+		"heat_program", t.cfg.heatProgram, "restart_margin_f", t.cfg.restartMarginF,
+		"preheat", t.cfg.preheat, "preheat_max", t.cfg.preheatMax.String())
 	return nil
 }
 
@@ -224,12 +247,12 @@ func (t *Thermostat) onPump(m map[string]any) {
 	if m == nil {
 		return
 	}
-	ts := tsOr(m, t.now())
 	running := truthy(m["running"])
 	flowing := running && num(m["flow_gpm"]) > 0
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	ts := tsOr(m, t.now())
 	if ts.Before(t.pumpAt) {
 		return // out of order
 	}
@@ -248,7 +271,7 @@ func (t *Thermostat) onPump(m map[string]any) {
 	}
 	// Someone (a schedule, a person) replaced the heating program: not ours any more.
 	if running && t.pumpProgram != "" && t.pumpProgram != t.cfg.heatProgram {
-		t.ownRun = false
+		t.endRunLocked()
 	}
 	switch {
 	case !flowing:
@@ -260,7 +283,7 @@ func (t *Thermostat) onPump(m map[string]any) {
 	// A heating run is over when the pump goes from running to off, or never
 	// started at all.
 	if !running && (wasRunning || ts.Sub(t.lastStart) > 5*time.Minute) {
-		t.ownRun = false
+		t.endRunLocked()
 	}
 	t.evaluateLocked()
 }
@@ -286,6 +309,7 @@ func (t *Thermostat) onHeat(m map[string]any) {
 	}
 	t.poolC, t.poolAt = &pool, ts
 	t.reached = pool >= fToC(t.pttF)
+	t.noteRunReadingLocked(pool, ts)
 	t.evaluateLocked()
 }
 
@@ -378,13 +402,19 @@ func (t *Thermostat) evaluateLocked() {
 		if t.pumpProgram != "" && t.pumpProgram == t.cfg.samplerProgramName {
 			return // the sampler stops its own program
 		}
+		// Our pre-heat, still wanted, carries on through a no-swim window and
+		// outside swimming windows until its window starts.
+		preheating := t.preheatingLocked(now)
+		keep := preheating && t.preheatWantedLocked(now)
 		var reason string
 		switch {
 		case t.reachedThisRunLocked(now):
 			reason = "ptt_reached"
-		case win == "no_swim":
+		case preheating && !keep:
+			reason = "preheat_cancelled"
+		case win == "no_swim" && !keep:
 			reason = "no_swim_window"
-		case t.ownRun && win != "swim":
+		case t.ownRun && win != "swim" && !keep:
 			reason = "swim_window_ended"
 		default:
 			return
@@ -414,12 +444,9 @@ func (t *Thermostat) evaluateLocked() {
 		return
 	}
 
-	// Pump off: heat only in a swimming window, from a recent pool reading, and
-	// only when the pump's own state is known.
-	if win != "swim" || t.poolC == nil || t.pumpAt.IsZero() || now.Sub(t.pumpAt) > t.cfg.maxReadingAge {
-		return
-	}
-	if now.Sub(t.poolAt) > t.cfg.maxSampleAge || *t.poolC > fToC(t.pttF-t.cfg.restartMarginF) {
+	// Pump off: heat in a swimming window, or pre-heat for the next one, from a
+	// recent pool reading, and only when the pump's own state is known.
+	if t.poolC == nil || t.pumpAt.IsZero() || now.Sub(t.pumpAt) > t.cfg.maxReadingAge || now.Sub(t.poolAt) > t.cfg.maxSampleAge {
 		return
 	}
 	if now.Sub(t.lastStart) < t.cfg.startCooldown || now.Sub(t.lastStop) < t.cfg.stopCooldown {
@@ -427,13 +454,31 @@ func (t *Thermostat) evaluateLocked() {
 	}
 	fields := map[string]any{"pool_temp_c": *t.poolC, "ptt_f": t.pttF, "program": t.cfg.heatProgram,
 		"start_at_or_below_f": t.pttF - t.cfg.restartMarginF}
+	kind, readyBy := kindHeat, time.Time{}
+	if win == "swim" {
+		if *t.poolC > fToC(t.pttF-t.cfg.restartMarginF) {
+			return
+		}
+	} else {
+		p, ok := t.planLocked(now)
+		if !ok || now.Before(p.startAt) {
+			return
+		}
+		kind, readyBy = kindPreheat, p.readyBy
+		fields["ready_by"] = p.readyBy.UTC().Format(time.RFC3339)
+		fields["need_h"] = round2(p.needH)
+		fields["rate_f_per_h"] = round2(p.rate)
+		fields["expected_f_at_ready"] = round2(p.expectedF)
+		fields["short"] = p.short
+	}
 	t.starting, t.lastStart = true, now
 	t.wg.Add(1)
-	go t.start(fields)
+	go t.start(kind, readyBy, fields)
 }
 
-// start starts the heating program.
-func (t *Thermostat) start(fields map[string]any) {
+// start starts the heating program, for a swimming window (kindHeat) or ahead
+// of one (kindPreheat, for readyBy).
+func (t *Thermostat) start(kind string, readyBy time.Time, fields map[string]any) {
 	defer t.wg.Done()
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.runCtx), t.cfg.commandTimeout)
 	defer cancel()
@@ -451,9 +496,20 @@ func (t *Thermostat) start(fields map[string]any) {
 		t.mu.Unlock()
 		return
 	}
-	t.ownRun = true
-	t.event("heat_started", fields)
-	t.logger.Info("pool below target in a swimming window: heating", "pool_temp_c", fields["pool_temp_c"], "program", t.cfg.heatProgram)
+	t.ownRun, t.runKind, t.readyBy = true, kind, readyBy
+	t.runFirstAt, t.runLastAt = time.Time{}, time.Time{}
+	if kind == kindPreheat {
+		t.event("preheat_started", fields)
+		if fields["short"] == true {
+			t.event("preheat_short", map[string]any{"ready_by": fields["ready_by"], "need_h": fields["need_h"],
+				"expected_f_at_ready": fields["expected_f_at_ready"], "ptt_f": t.pttF})
+		}
+		t.logger.Info("pre-heating for the next swimming window", "pool_temp_c", fields["pool_temp_c"],
+			"ready_by", fields["ready_by"], "need_h", fields["need_h"], "expected_f_at_ready", fields["expected_f_at_ready"])
+	} else {
+		t.event("heat_started", fields)
+		t.logger.Info("pool below target in a swimming window: heating", "pool_temp_c", fields["pool_temp_c"], "program", t.cfg.heatProgram)
+	}
 	t.mu.Unlock()
 	t.saveRun()
 }
@@ -477,7 +533,7 @@ func (t *Thermostat) stop(fields map[string]any) {
 	} else {
 		fields["confirmed"] = reply["status"] == "ok"
 		t.event("pump_stopped", fields)
-		t.ownRun = false
+		t.endRunLocked()
 		t.logger.Info("pump stopped", "reason", fields["reason"], "pool_temp_c", fields["pool_temp_c"], "ptt_f", fields["ptt_f"], "program", fields["program"])
 	}
 	t.mu.Unlock()
@@ -511,6 +567,7 @@ func (t *Thermostat) onTick() {
 	t.publish(t.dataSubject, st)
 	t.saveFilter(day, ft)
 	t.saveRun() // a run that ended on a pump reading
+	t.saveRate()
 }
 
 func (t *Thermostat) stateLocked() map[string]any {
@@ -541,6 +598,7 @@ func (t *Thermostat) stateLocked() map[string]any {
 		st["pool_temp_age_s"] = math.Round(now.Sub(t.poolAt).Seconds())
 		st["at_target"] = t.reached
 	}
+	t.preheatStateLocked(now, st)
 	return st
 }
 
@@ -558,6 +616,7 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 		Command string   `json:"command"`
 		F       *float64 `json:"f"`
 		Windows any      `json:"windows"`
+		Set     *bool    `json:"set"`
 	}
 	reply := map[string]any{"status": "ok"}
 	if err := json.Unmarshal(m.Data, &cmd); err != nil {
@@ -585,9 +644,11 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 			}
 		case "set_swim_today", "clear_swim_today":
 			reply = t.setSwimToday(cmd.Command == "set_swim_today", cmd.Windows)
+		case "preheat_today":
+			reply = t.setPreheatToday(cmd.Set)
 		default:
 			reply = map[string]any{"status": "error", "error": fmt.Sprintf(
-				"unknown command %q (have: get_state, set_ptt, set_swim_today, clear_swim_today)", cmd.Command)}
+				"unknown command %q (have: get_state, set_ptt, set_swim_today, clear_swim_today, preheat_today)", cmd.Command)}
 		}
 	}
 	if m.Reply != "" {
@@ -742,17 +803,20 @@ func (t *Thermostat) loadRun(ctx context.Context) {
 	t.runSaveMu.Lock()
 	t.savedRun = raw
 	t.runSaveMu.Unlock()
-	started, err := time.Parse(time.RFC3339, raw)
+	started, kind, readyBy, err := parseSavedRun(raw)
 	if err != nil {
+		t.logger.Warn("ignoring saved heating run", "value", raw, "error", err)
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.dayOf(started) != t.dayOf(t.now()) {
+	today := t.dayOf(t.now())
+	if t.dayOf(started) != today && !(kind == kindPreheat && t.dayOf(readyBy) == today) {
 		return
 	}
-	t.ownRun, t.lastStart = true, started
-	t.logger.Info("resuming the heating run started before the restart", "started", raw, "program", t.cfg.heatProgram)
+	t.ownRun, t.lastStart, t.runKind, t.readyBy = true, started, kind, readyBy
+	t.logger.Info("resuming the heating run started before the restart", "started", started.Format(time.RFC3339),
+		"kind", kind, "program", t.cfg.heatProgram)
 }
 
 // saveRun writes runKey when ownRun changed: the start time, or a delete. The
@@ -766,7 +830,15 @@ func (t *Thermostat) saveRun() {
 	t.mu.Lock()
 	val := ""
 	if t.ownRun {
-		val = t.lastStart.UTC().Format(time.RFC3339)
+		v := savedRunValue{Started: t.lastStart.UTC().Format(time.RFC3339), Kind: t.runKind}
+		if v.Kind == "" {
+			v.Kind = kindHeat
+		}
+		if !t.readyBy.IsZero() {
+			v.ReadyBy = t.readyBy.UTC().Format(time.RFC3339)
+		}
+		b, _ := json.Marshal(v)
+		val = string(b)
 	}
 	t.mu.Unlock()
 	if val == t.savedRun {
@@ -822,6 +894,7 @@ func (t *Thermostat) Close(ctx context.Context) error {
 	}
 	t.saveFilter(day, ft)
 	t.saveRun()
+	t.saveRate()
 	cancel()
 	done := make(chan struct{})
 	go func() { t.wg.Wait(); close(done) }()

@@ -39,6 +39,11 @@ type config struct {
 	restartMarginF  float64  // start heating at or below PTT minus this (°F)
 	startCooldown   time.Duration
 	maxSampleAge    time.Duration // older pool temperatures do not start heating
+
+	preheat       bool          // start heatProgram early so the pool is at PTT when a swimming window opens
+	heatRateF     float64       // °F per hour of heating, until a rate is learned
+	preheatMargin float64       // the estimated hours are multiplied by this
+	preheatMax    time.Duration // never start more than this before a window
 }
 
 // window is a daily time range in local time, [start, end) in minutes after
@@ -129,6 +134,9 @@ func parseConfig(conf map[string]any) (*config, error) {
 		restartMarginF:     1,
 		startCooldown:      10 * time.Minute,
 		maxSampleAge:       90 * time.Minute,
+		heatRateF:          0.45,
+		preheatMargin:      1.2,
+		preheatMax:         6 * time.Hour,
 	}
 	for _, key := range []string{"robot_id", "namespace", "robot_name"} {
 		if s, _ := conf[key].(string); s != "" {
@@ -187,7 +195,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 	}
 	for key, dst := range map[string]*time.Duration{
 		"min_flow_time": &c.minFlowTime, "max_reading_age": &c.maxReadingAge, "stop_cooldown": &c.stopCooldown,
-		"start_cooldown": &c.startCooldown, "max_sample_age": &c.maxSampleAge,
+		"start_cooldown": &c.startCooldown, "max_sample_age": &c.maxSampleAge, "preheat_max": &c.preheatMax,
 	} {
 		if s, _ := conf[key].(string); s != "" {
 			d, err := time.ParseDuration(s)
@@ -238,6 +246,38 @@ func parseConfig(conf map[string]any) (*config, error) {
 			return nil, fmt.Errorf("restart_margin_f must be between 0 and 10")
 		}
 		c.restartMarginF = m
+	}
+	switch v := conf["preheat"].(type) {
+	case nil:
+	case bool:
+		c.preheat = v
+	case string: // RDL ${VAR} substitutions arrive as strings
+		b, err := strconv.ParseBool(v)
+		if err != nil && v != "" {
+			return nil, fmt.Errorf("preheat %q: want true or false", v)
+		}
+		c.preheat = b
+	default:
+		return nil, fmt.Errorf("preheat: want true or false")
+	}
+	for key, dst := range map[string]*float64{"heat_rate_f_per_h": &c.heatRateF, "preheat_margin": &c.preheatMargin} {
+		if f, ok, err := number(conf[key]); err != nil {
+			return nil, fmt.Errorf("%s: %w", key, err)
+		} else if ok {
+			*dst = f
+		}
+	}
+	if !(c.heatRateF > 0 && c.heatRateF <= 3) {
+		return nil, fmt.Errorf("heat_rate_f_per_h must be more than 0 and at most 3")
+	}
+	if !(c.preheatMargin >= 1 && c.preheatMargin <= 3) {
+		return nil, fmt.Errorf("preheat_margin must be between 1 and 3")
+	}
+	if c.preheatMax < 0 || c.preheatMax > 12*time.Hour {
+		return nil, fmt.Errorf("preheat_max must be between 0 and 12h")
+	}
+	if c.preheat && (len(c.swim) == 0 || c.heatProgram == "") {
+		return nil, fmt.Errorf("preheat needs swim_windows and heat_program: it heats for the next swimming window")
 	}
 	if s, _ := conf["timezone"].(string); s != "" {
 		loc, err := time.LoadLocation(s)

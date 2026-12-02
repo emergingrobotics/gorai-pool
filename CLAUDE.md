@@ -30,7 +30,8 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
   pump power); cleanup must always run. See the README section before changing it.
 - `services/thermostat/` — `thermostat/pool`: stops the pump at the pool target (PTT) once the
   day's minimum filtration has run; in swimming windows starts `heat_program` when the pool is
-  cold; in no-swim windows stops any program. Commands real equipment (pump `start_program` and
+  cold; pre-heats before a swimming window (`docs/preheat.md` is the spec; keep code and spec
+  in step); in no-swim windows stops any program but its own pre-heat. Commands real equipment (pump `start_program` and
   `stop`; never the heat pump). See the README section before changing it.
 - `services/recorder/` — NATS -> VictoriaMetrics bridge.
   - `config.go` parses attributes (the runtime merges RDL attributes into the top level of conf).

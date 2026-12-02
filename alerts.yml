@@ -111,7 +111,7 @@ groups:
       - alert: PumpRunningInNoSwimWindow
         expr: >-
           thermostat_in_no_swim_window == 1 and thermostat_pump_running == 1
-          and thermostat_filter_met == 1
+          and thermostat_filter_met == 1 and thermostat_preheating == 0
         for: 30m
         labels: { severity: warning }
         annotations:

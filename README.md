@@ -180,8 +180,9 @@ every hour (`at_minute`) the `sampler` service takes a sample:
   2. Start the pump program **`Gorai`** (a manual program in the Pentair app, at the
      lowest speed that still trips the heat pump's flow switch).
   3. Wait for a pump reading with flow and a heat pump reading with valid water
-     temperature, at most `max_wait` (5m). A temperature only counts once water has
-     flowed for `min_flow_time` (30s), so it is pool water rather than water that sat
+     temperature, at most `max_wait` (8m). A temperature only counts once water has
+     flowed for `min_flow_time` (5m; the heat pump's reading lags 1–4 minutes behind
+     the water, see [docs/preheat.md](docs/preheat.md)), so it is pool water rather than water that sat
      in the pipe. Once water moves, the heat pump is asked for a fresh poll every 30s
      instead of waiting for its 2m interval. The recorded pump flow and power are the
      latest reading, i.e. settled rather than priming values.
@@ -239,7 +240,7 @@ energy. The thermostat:
 
 1. Trusts a pool temperature only when the heat pump reports water flowing and valid
    water temperatures, the reading is at most `max_reading_age` (10m) old, and water
-   has flowed for `min_flow_time` (30s), so it is pool water, not pipe water.
+   has flowed for `min_flow_time` (5m), so it is pool water, not pipe water.
 2. When such a reading is at or above PTT while a program runs, sends the pump
    `stop`. Pentair schedules start it again later; the check repeats each time.
 3. **Filtration first**: it does not stop a program until the pump has run
@@ -260,8 +261,8 @@ lists (a range may cross midnight; the two kinds must not overlap):
 
 | Window | `robot.json` | What the thermostat does |
 |---|---|---|
-| Swimming | `swim_windows` (`12:00-17:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`TemperatureUp`, a manual program, so it runs until stopped). The PTT stop above ends the run. A run it started is stopped when the window ends, even across a robot restart (saved in KV as `heat_run`; a run replaced by another program is no longer its own). |
-| Never swimming | `no_swim_windows` (`21:00-09:00`) | Never starts the pump. Stops any running program (Pentair schedules included), whatever the temperature, once the day's filtration is met. |
+| Swimming | `swim_windows` (`14:00-18:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`TemperatureUp`, a manual program, so it runs until stopped). The PTT stop above ends the run. A run it started is stopped when the window ends, even across a robot restart (saved in KV as `heat_run`; a run replaced by another program is no longer its own). |
+| Never swimming | `no_swim_windows` (`21:00-09:00`) | Never starts the pump, except to pre-heat (below). Stops any running program (Pentair schedules included; not its own pre-heat), whatever the temperature, once the day's filtration is met. |
 | Neither | | Only the PTT stop. |
 
 - With the pump off, the only pool temperature is the sampler's hourly reading, so a cold
@@ -287,13 +288,40 @@ make swim-today                            # show today's windows
 (These send `{"command":"set_swim_today","windows":["12:00-14:00"]}` and
 `{"command":"clear_swim_today"}` on `gorai.pool.thermostat.command`.)
 
+### Pre-heating
+
+With `preheat: true` the thermostat starts `heat_program` before a swimming window so the
+pool is at PTT when it opens ([docs/preheat.md](docs/preheat.md) has the data behind it):
+
+- With the pump off and outside a swimming window, it plans for the next window's start
+  (today's override or `swim_windows`, else tomorrow's): `(PTT − pool °F) / rate ×
+  preheat_margin` hours before it, but never more than `preheat_max` (6h) before. With
+  `14:00-18:00` that is 08:00 at the earliest.
+- Only when the pool is at or below PTT − `restart_margin_f`, from a reading at most
+  `max_sample_age` old, with the same cooldowns as a swim-window start.
+- That run is not stopped by the no-swim window or for being outside a swimming window
+  until its window starts; then it is that window's run (PTT stop, ends with the window).
+  Reaching PTT first stops it as usual. If the window goes away (`make swim-today W=none`,
+  `preheat_today`) the run is stopped (`preheat_cancelled`), once filtration is met.
+- When the gap needs more than `preheat_max` it still starts at the cap and sends
+  `preheat_short` with the temperature it expects at the window start.
+- The rate starts at `heat_rate_f_per_h` (0.45 °F/h, from the history) and is learned from
+  each of its own runs of 3h or more that rose 1 °C or more: `0.7 × old + 0.3 × run`,
+  clamped to 0.1–2 °F/h, saved in KV (`heat_rate`).
+- Skip it for the rest of today:
+  `nats req gorai.pool.thermostat.command '{"command":"preheat_today","set":false}'`
+  (`"set":true` undoes it; saved in KV as `preheat_skip.<date>`).
+
 State is published every minute on `gorai.pool.thermostat.data` and recorded as
 `thermostat_*` (`ptt_f`, `pool_temp_c`, `at_target`, `filter_s`, `filter_met`,
-`pump_running`, `in_swim_window`, `in_no_swim_window`, `heating_run`). Events on
-`gorai.pool.thermostat.event`: `heat_started`, `start_failed`, the reason for a stop
-(`ptt_reached`, `no_swim_window`, `swim_window_ended`) followed by `pump_stopped` or
-`stop_failed`, `stop_deferred` (with the stop it held back in `deferred`), `ptt_changed`,
-`swim_windows_changed`. `get_state` also returns `swim_windows` (today's) and `swim_override`.
+`pump_running`, `in_swim_window`, `in_no_swim_window`, `heating_run`, `preheating`,
+`heat_rate_f_per_h`, and while a pre-heat is planned `preheat_start_at_s`,
+`preheat_ready_by_s`, `preheat_need_h`, `expected_f_at_ready`, `preheat_short`). Events on
+`gorai.pool.thermostat.event`: `heat_started`, `preheat_started`, `preheat_short`,
+`start_failed`, the reason for a stop (`ptt_reached`, `no_swim_window`,
+`swim_window_ended`, `preheat_cancelled`) followed by `pump_stopped` or `stop_failed`,
+`stop_deferred` (with the stop it held back in `deferred`), `ptt_changed`,
+`swim_windows_changed`, `preheat_today`, `heat_rate_learned`. `get_state` also returns `swim_windows` (today's) and `swim_override`.
 `pool-watch` shows a `TH` line when its state changes.
 
 Change PTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; edit `ptt_f` in `robot.json` to keep it):

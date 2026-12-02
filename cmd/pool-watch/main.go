@@ -223,8 +223,8 @@ func sample(v map[string]any) string {
 // thermostat prints the thermostat's state when something in it changes (it
 // publishes every minute).
 func (w *watcher) thermostat(v map[string]any) {
-	key := fmt.Sprintf("%v|%v|%v|%v|%v|%v|%v", v["ptt_f"], v["at_target"], v["filter_met"], v["pump_running"],
-		v["in_swim_window"], v["in_no_swim_window"], v["heating_run"])
+	key := fmt.Sprintf("%v|%v|%v|%v|%v|%v|%v|%v|%v", v["ptt_f"], v["at_target"], v["filter_met"], v["pump_running"],
+		v["in_swim_window"], v["in_no_swim_window"], v["heating_run"], v["preheating"], v["preheat_start_at_s"])
 	w.mu.Lock()
 	changed := key != w.lastTherm
 	w.lastTherm = key
@@ -250,7 +250,28 @@ func (w *watcher) thermostat(v map[string]any) {
 	if v["heating_run"] == true {
 		s += paint("33", "  HEATING")
 	}
+	s += preheat(v)
 	line("TH", s)
+}
+
+// preheat describes the pre-heat in progress or planned for the next window.
+func preheat(v map[string]any) string {
+	clock := func(k string) string {
+		f, _ := v[k].(float64)
+		return time.Unix(int64(f), 0).Format("15:04")
+	}
+	if v["preheating"] == true {
+		return paint("33", "  PRE-HEATING for "+clock("preheat_ready_by_s"))
+	}
+	if _, ok := v["preheat_start_at_s"].(float64); !ok {
+		return ""
+	}
+	s := fmt.Sprintf("  preheat %s (%sh at %s°F/h) -> %s°F by %s", clock("preheat_start_at_s"), trim(v["preheat_need_h"]),
+		trim(v["heat_rate_f_per_h"]), trim(v["expected_f_at_ready"]), clock("preheat_ready_by_s"))
+	if v["preheat_short"] == true {
+		s += " (short)"
+	}
+	return s
 }
 
 func hours(v any) string {
