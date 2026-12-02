@@ -18,6 +18,7 @@ type config struct {
 	pttF float64 // pool target temperature, °F
 
 	pumpName           string // component names, looked up in the runtime's deps
+	heatPumpName       string // needed only with hpttC
 	pumpSubject        string // .data subjects watched for readings
 	heatPumpSubject    string
 	samplerEventSubj   string // sampler events: a forced sample in progress is left alone
@@ -44,6 +45,8 @@ type config struct {
 	heatRateF     float64       // °F per hour of heating, until a rate is learned
 	preheatMargin float64       // the estimated hours are multiplied by this
 	preheatMax    time.Duration // never start more than this before a window
+
+	hpttC float64 // heat pump target, °C, kept set on the heat pump (0 = leave it alone)
 }
 
 // window is a daily time range in local time, [start, end) in minutes after
@@ -154,8 +157,8 @@ func parseConfig(conf map[string]any) (*config, error) {
 	}
 	str("name", &c.name)
 	str("pump", &c.pumpName)
-	heatPumpName := "heat-pump"
-	str("heat_pump", &heatPumpName)
+	c.heatPumpName = "heat-pump"
+	str("heat_pump", &c.heatPumpName)
 	samplerName := "sampler"
 	str("sampler", &samplerName)
 	str("sampler_program", &c.samplerProgramName)
@@ -175,7 +178,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 	c.pttF = f
 
 	c.pumpSubject = fmt.Sprintf("gorai.%s.%s.data", c.robotID, c.pumpName)
-	c.heatPumpSubject = fmt.Sprintf("gorai.%s.%s.data", c.robotID, heatPumpName)
+	c.heatPumpSubject = fmt.Sprintf("gorai.%s.%s.data", c.robotID, c.heatPumpName)
 	c.samplerEventSubj = fmt.Sprintf("gorai.%s.%s.event", c.robotID, samplerName)
 	c.samplerDataSubj = fmt.Sprintf("gorai.%s.%s.data", c.robotID, samplerName)
 	c.tickSubject = fmt.Sprintf("gorai.%s.clock.data", c.robotID)
@@ -278,6 +281,14 @@ func parseConfig(conf map[string]any) (*config, error) {
 	}
 	if c.preheat && (len(c.swim) == 0 || c.heatProgram == "") {
 		return nil, fmt.Errorf("preheat needs swim_windows and heat_program: it heats for the next swimming window")
+	}
+	if h, ok, err := number(conf["hptt_c"]); err != nil {
+		return nil, fmt.Errorf("hptt_c: %w", err)
+	} else if ok && h != 0 {
+		if err := validHPTT(h, c.pttF); err != nil {
+			return nil, err
+		}
+		c.hpttC = h
 	}
 	if s, _ := conf["timezone"].(string); s != "" {
 		loc, err := time.LoadLocation(s)

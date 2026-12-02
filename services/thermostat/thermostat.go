@@ -46,7 +46,10 @@
 //     and saved in NATS JetStream KV, so a restart does not reset it.
 //   - The sampler's forced sample (its program, or between its sample_started
 //     and sample_done/sample_incomplete events) is never interfered with.
-//   - The heat pump is never commanded: its power and target are left alone.
+//   - The heat pump's power is never touched. Its target is left alone unless
+//     hptt_c is set; then it is kept at hptt_c (set_temperature whenever a
+//     reading shows another target, at most every 10 minutes). hptt_c must be
+//     above PTT.
 //
 // State goes to gorai.<robot_id>.<name>.data on every clock tick; events to
 // gorai.<robot_id>.<name>.event. Commands on gorai.<robot_id>.<name>.command
@@ -56,7 +59,9 @@
 // swim_windows for the rest of today's local date, [] for no swimming today;
 // saved in KV so a restart keeps it, and tomorrow is back to swim_windows) and
 // {"command":"clear_swim_today"}, and {"command":"preheat_today","set":false}
-// (no pre-heating for the rest of today; "set":true undoes it).
+// (no pre-heating for the rest of today; "set":true undoes it), and
+// {"command":"set_hptt","c":40} (the heat pump target until restart; 0 = leave
+// it alone).
 package thermostat
 
 import (
@@ -95,11 +100,12 @@ type device interface {
 
 // Thermostat is the service instance.
 type Thermostat struct {
-	cfg    *config
-	logger *slog.Logger
-	conn   *nats.Conn
-	pump   device
-	now    func() time.Time
+	cfg      *config
+	logger   *slog.Logger
+	conn     *nats.Conn
+	pump     device
+	heatPump device // nil unless hptt_c is set
+	now      func() time.Time
 
 	dataSubject, eventSubject, commandSubject string
 
@@ -131,6 +137,10 @@ type Thermostat struct {
 	skipDay       string   // local date pre-heating is skipped (preheat_today false)
 	swimDay       string   // local date swimToday applies to ("" = no override)
 	swimToday     []window // that day's swimming windows, in place of cfg.swim
+	hpttC         float64  // heat pump target to keep (0 = leave it alone)
+	hpTargetC     *float64 // heat pump target as last reported
+	hpttSetting   bool
+	hpttLastTry   time.Time
 
 	kv     jetstream.KeyValue // nil when JetStream is unavailable
 	subs   []*nats.Subscription
@@ -175,6 +185,16 @@ func New(ctx context.Context, deps registry.Dependencies, conf registry.Config) 
 		return nil, fmt.Errorf("thermostat: component %q does not support DoCommand", cfg.pumpName)
 	}
 	t.pump = d
+	if cfg.hpttC > 0 {
+		v, err := deps.Get(cfg.heatPumpName)
+		hp, ok := v.(device)
+		if err != nil || !ok {
+			return nil, fmt.Errorf("thermostat: hptt_c needs heat pump component %q with DoCommand", cfg.heatPumpName)
+		}
+		t.heatPump, t.hpttC = hp, cfg.hpttC
+	} else if v, err := deps.Get(cfg.heatPumpName); err == nil {
+		t.heatPump, _ = v.(device) // for set_hptt
+	}
 	t.logger = t.logger.With("service", "thermostat")
 	base := fmt.Sprintf("gorai.%s.%s", cfg.robotID, cfg.name)
 	t.dataSubject, t.eventSubject, t.commandSubject = base+".data", base+".event", base+".command"
@@ -238,7 +258,7 @@ func (t *Thermostat) Start(ctx context.Context) error {
 	t.logger.Info("thermostat started", "ptt_f", t.cfg.pttF, "min_filter_hours", t.cfg.minFilter.Hours(),
 		"swim_windows", fmt.Sprint(t.cfg.swim), "swim_windows_today", today, "no_swim_windows", fmt.Sprint(t.cfg.noSwim),
 		"heat_program", t.cfg.heatProgram, "restart_margin_f", t.cfg.restartMarginF,
-		"preheat", t.cfg.preheat, "preheat_max", t.cfg.preheatMax.String())
+		"preheat", t.cfg.preheat, "preheat_max", t.cfg.preheatMax.String(), "hptt_c", t.cfg.hpttC)
 	return nil
 }
 
@@ -299,6 +319,9 @@ func (t *Thermostat) onHeat(m map[string]any) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
+	if !ts.IsZero() && now.Sub(ts) <= t.cfg.maxReadingAge {
+		t.checkHPTTLocked(m, now)
+	}
 	switch {
 	case !ok || ts.IsZero() || now.Sub(ts) > t.cfg.maxReadingAge:
 		return
@@ -599,6 +622,7 @@ func (t *Thermostat) stateLocked() map[string]any {
 		st["at_target"] = t.reached
 	}
 	t.preheatStateLocked(now, st)
+	t.hpttStateLocked(st)
 	return st
 }
 
@@ -617,6 +641,7 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 		F       *float64 `json:"f"`
 		Windows any      `json:"windows"`
 		Set     *bool    `json:"set"`
+		C       *float64 `json:"c"`
 	}
 	reply := map[string]any{"status": "ok"}
 	if err := json.Unmarshal(m.Data, &cmd); err != nil {
@@ -632,6 +657,8 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 				reply = map[string]any{"status": "error", "error": `set_ptt needs "f" (°F)`}
 			} else if err := validPTT(*cmd.F); err != nil {
 				reply = map[string]any{"status": "error", "error": err.Error()}
+			} else if err := t.pttUnderHPTT(*cmd.F); err != nil {
+				reply = map[string]any{"status": "error", "error": err.Error()}
 			} else {
 				t.mu.Lock()
 				old := t.pttF
@@ -646,9 +673,11 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 			reply = t.setSwimToday(cmd.Command == "set_swim_today", cmd.Windows)
 		case "preheat_today":
 			reply = t.setPreheatToday(cmd.Set)
+		case "set_hptt":
+			reply = t.setHPTTCommand(cmd.C)
 		default:
 			reply = map[string]any{"status": "error", "error": fmt.Sprintf(
-				"unknown command %q (have: get_state, set_ptt, set_swim_today, clear_swim_today, preheat_today)", cmd.Command)}
+				"unknown command %q (have: get_state, set_ptt, set_swim_today, clear_swim_today, preheat_today, set_hptt)", cmd.Command)}
 		}
 	}
 	if m.Reply != "" {

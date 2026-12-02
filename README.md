@@ -230,8 +230,13 @@ make sample-now                    # run a sample now and watch it
 
 Two targets:
 
-- **HPTT**, the heat pump's own target, set high (in the Aqua Temp app, e.g. 94°F).
-  The heat pump then heats hard whenever water flows.
+- **HPTT**, the heat pump's own target, set high (`hptt_c` in `robot.json`, 40°C = 104°F).
+  The heat pump then heats hard whenever water flows. The thermostat keeps it there:
+  whenever a heat pump reading shows another target (at start-up, or after a change in
+  the Aqua Temp app) it sends the heat pump `set_temperature`, at most every 10 minutes
+  (`hptt_set` / `hptt_set_failed` events). Leave `hptt_c` out to manage HPTT in the app
+  instead. It must be above PTT. Why high: the compressor seems to slow as the water nears
+  HPTT (full speed only with HPTT ≥ 5°C, setting `H35`, above the water; 62 Hz at 32.2°C, 70 Hz at 34.4°C).
 - **PTT**, the pool target (`ptt_f` in `robot.json`, 88°F). The `thermostat` service
   stops the pump once the pool reaches it.
 
@@ -247,7 +252,7 @@ energy. The thermostat:
    `min_filter_hours` (1; `0` stops at once) today, in the robot's `timezone`. Until then it
    publishes `stop_deferred` and the heat pump keeps heating past PTT. Run time is
    counted from the pump's readings and kept in NATS KV across restarts.
-4. Never touches the heat pump, and leaves the sampler's forced sample (and its
+4. Never turns the heat pump on or off (only its target, above), and leaves the sampler's forced sample (and its
    `Gorai` program) alone. After a stop it waits `stop_cooldown` (3m) before trying
    again.
 
@@ -315,19 +320,21 @@ pool is at PTT when it opens ([docs/preheat.md](docs/preheat.md) has the data be
 State is published every minute on `gorai.pool.thermostat.data` and recorded as
 `thermostat_*` (`ptt_f`, `pool_temp_c`, `at_target`, `filter_s`, `filter_met`,
 `pump_running`, `in_swim_window`, `in_no_swim_window`, `heating_run`, `preheating`,
-`heat_rate_f_per_h`, and while a pre-heat is planned `preheat_start_at_s`,
+`heat_rate_f_per_h`, `hptt_c`, `heat_pump_target_c` (as the heat pump reports it), and while a pre-heat is planned `preheat_start_at_s`,
 `preheat_ready_by_s`, `preheat_need_h`, `expected_f_at_ready`, `preheat_short`). Events on
 `gorai.pool.thermostat.event`: `heat_started`, `preheat_started`, `preheat_short`,
 `start_failed`, the reason for a stop (`ptt_reached`, `no_swim_window`,
 `swim_window_ended`, `preheat_cancelled`) followed by `pump_stopped` or `stop_failed`,
 `stop_deferred` (with the stop it held back in `deferred`), `ptt_changed`,
-`swim_windows_changed`, `preheat_today`, `heat_rate_learned`. `get_state` also returns `swim_windows` (today's) and `swim_override`.
+`swim_windows_changed`, `preheat_today`, `heat_rate_learned`, `hptt_set`, `hptt_set_failed`,
+`hptt_changed`. `get_state` also returns `swim_windows` (today's) and `swim_override`.
 `pool-watch` shows a `TH` line when its state changes.
 
-Change PTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; edit `ptt_f` in `robot.json` to keep it):
+Change PTT or HPTT without a restart, with the [nats CLI](https://github.com/nats-io/natscli) (lasts until the next restart; edit `ptt_f` / `hptt_c` in `robot.json` to keep it):
 
 ```bash
 nats req gorai.pool.thermostat.command '{"command":"set_ptt","f":86}'
+nats req gorai.pool.thermostat.command '{"command":"set_hptt","c":36}'   # 0 = leave HPTT alone
 nats req gorai.pool.thermostat.command '{"command":"get_state"}'
 ```
 

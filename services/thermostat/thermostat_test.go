@@ -17,6 +17,7 @@ type fakePump struct {
 	mu       sync.Mutex
 	cmds     []string
 	programs []any // "program" of each start_program
+	temps    []any // "temp_c" of each set_temperature
 }
 
 func (p *fakePump) DoCommand(_ context.Context, cmd map[string]any) (map[string]any, error) {
@@ -25,6 +26,9 @@ func (p *fakePump) DoCommand(_ context.Context, cmd map[string]any) (map[string]
 	p.cmds = append(p.cmds, cmd["command"].(string))
 	if cmd["command"] == "start_program" {
 		p.programs = append(p.programs, cmd["program"])
+	}
+	if cmd["command"] == "set_temperature" {
+		p.temps = append(p.temps, cmd["temp_c"])
 	}
 	return map[string]any{"status": "ok", "confirmed": true}, nil
 }
@@ -39,6 +43,7 @@ type harness struct {
 	t      *testing.T
 	nc     *nats.Conn
 	pump   *fakePump
+	hp     *fakePump // the heat pump
 	th     *Thermostat
 	events *natstest.Collector
 	data   *natstest.Collector
@@ -52,13 +57,13 @@ func newHarness(t *testing.T, conf map[string]any) *harness {
 	for k, v := range conf {
 		c[k] = v
 	}
-	p := &fakePump{}
-	v, err := New(context.Background(), natstest.Deps{"nats": nc, "pool-pump": p}, c)
+	p, hp := &fakePump{}, &fakePump{}
+	v, err := New(context.Background(), natstest.Deps{"nats": nc, "pool-pump": p, "heat-pump": hp}, c)
 	if err != nil {
 		t.Fatal(err)
 	}
 	th := v.(*Thermostat)
-	h := &harness{t: t, nc: nc, pump: p, th: th, start: time.Now().UTC().Truncate(time.Second)}
+	h := &harness{t: t, nc: nc, pump: p, hp: hp, th: th, start: time.Now().UTC().Truncate(time.Second)}
 	h.events = natstest.Collect(t, nc, "gorai.pool.thermostat.event")
 	h.data = natstest.Collect(t, nc, "gorai.pool.thermostat.data")
 	if err := th.Start(context.Background()); err != nil {
