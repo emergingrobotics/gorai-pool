@@ -244,3 +244,25 @@ func TestPowerCommandFinishingAfterAFlip(t *testing.T) {
 		t.Fatalf("set_power = %v, want it back on once allowed", got)
 	}
 }
+
+func TestCommandPublishesStateAtOnce(t *testing.T) {
+	h := newHarness(t, map[string]any{})
+	n := h.data.Len()
+	if r := h.req(`{"command":"get_state"}`); r["status"] != "ok" {
+		t.Fatalf("get_state = %v", r)
+	}
+	if r := h.req(`{"command":"set_enabled","enabled":false}`); r["status"] != "ok" {
+		t.Fatalf("set_enabled = %v", r)
+	}
+	// Published before the reply: already here, and only for the change.
+	msgs := h.data.Wait(t, n+1)
+	if len(msgs) != n+1 || msgs[n]["enabled"] != false {
+		t.Fatalf("data after set_enabled = %v, want one state with enabled false", msgs[n:])
+	}
+	if r := h.req(`{"command":"set_enabled"}`); r["status"] != "error" {
+		t.Fatalf("bad set_enabled = %v", r)
+	}
+	if got := h.data.Len(); got != n+1 {
+		t.Fatalf("a failed command published state (%d messages, want %d)", got, n+1)
+	}
+}

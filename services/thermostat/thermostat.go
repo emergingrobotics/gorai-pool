@@ -720,6 +720,14 @@ func (t *Thermostat) onCommand(m *nats.Msg) {
 				"unknown command %q (have: get_state, set_ptt, set_swim_today, clear_swim_today, preheat_today, set_hptt, set_enabled, set_swim_windows)", cmd.Command)}
 		}
 	}
+	// A change is published at once (not on the next minute's tick), before the
+	// reply, so whoever sent it sees the new state as soon as it is answered.
+	if cmd.Command != "get_state" && reply["status"] == "ok" {
+		t.mu.Lock()
+		st := t.stateLocked()
+		t.mu.Unlock()
+		t.publish(t.dataSubject, st)
+	}
 	if m.Reply != "" {
 		b, _ := json.Marshal(reply)
 		_ = m.Respond(b)

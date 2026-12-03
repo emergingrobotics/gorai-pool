@@ -711,8 +711,12 @@ func TestYesterdaysHeatingRunIsNotRestored(t *testing.T) {
 }
 
 func TestSetSwimWindowsCommand(t *testing.T) {
-	h := newHarness(t, map[string]any{"heat_program": "Afternoon20", "no_swim_windows": "21:00-09:00"})
-	for _, bad := range []string{`{"command":"set_swim_windows"}`, `{"command":"set_swim_windows","windows":["20:00-22:00"]}`, `{"command":"set_swim_windows","windows":["x"]}`} {
+	// The no-swim window is half a day from now, so the window around now below
+	// never overlaps it, whatever the time of day the test runs.
+	far := time.Now().Add(12 * time.Hour)
+	noSwim := far.Format("15:04") + "-" + far.Add(2*time.Hour).Format("15:04")
+	h := newHarness(t, map[string]any{"heat_program": "Afternoon20", "no_swim_windows": noSwim})
+	for _, bad := range []string{`{"command":"set_swim_windows"}`, `{"command":"set_swim_windows","windows":["` + noSwim + `"]}`, `{"command":"set_swim_windows","windows":["x"]}`} {
 		if r := h.req(bad); r["status"] != "error" {
 			t.Errorf("%s = %v, want error", bad, r)
 		}
