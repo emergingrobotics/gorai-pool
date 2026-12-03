@@ -185,33 +185,6 @@ function field(name, text, show) {
   }
 }
 
-function spark(points, ptt) {
-  const svg = $("#spark");
-  if (!svg) return;
-  svg.innerHTML = "";
-  if (!points || points.length < 2) {
-    field("spark_range", "no readings yet");
-    return;
-  }
-  const t0 = points[0].t, t1 = points[points.length - 1].t;
-  let lo = Math.min(...points.map((p) => p.f)), hi = Math.max(...points.map((p) => p.f));
-  if (ptt) { lo = Math.min(lo, ptt); hi = Math.max(hi, ptt); }
-  if (hi - lo < 2) { lo -= 1; hi += 1; }
-  const x = (t) => ((t - t0) / Math.max(1, t1 - t0)) * 300;
-  const y = (f) => 56 - ((f - lo) / (hi - lo)) * 52;
-  const ns = "http://www.w3.org/2000/svg";
-  if (ptt) {
-    const l = document.createElementNS(ns, "line");
-    l.setAttribute("x1", 0); l.setAttribute("x2", 300);
-    l.setAttribute("y1", y(ptt)); l.setAttribute("y2", y(ptt));
-    svg.appendChild(l);
-  }
-  const pl = document.createElementNS(ns, "polyline");
-  pl.setAttribute("points", points.map((p) => `${x(p.t).toFixed(1)},${y(p.f).toFixed(1)}`).join(" "));
-  svg.appendChild(pl);
-  field("spark_range", `${Math.min(...points.map((p) => p.f)).toFixed(1)}–${Math.max(...points.map((p) => p.f)).toFixed(1)}°F`);
-}
-
 let preheatSkipped = false;
 
 async function refresh() {
@@ -253,8 +226,8 @@ async function refresh() {
     if (h.air_f) s += ` · air ${h.air_f}°F`;
     field("heat_pump", s);
   }
-  const today = st.swim_today || [];
-  let t = today.length ? today.join(", ") : "No swimming today";
+  const today = st.swim_today;
+  let t = today === undefined ? "–" : today.length ? today.join(", ") : "No swimming today";
   if (st.swim_override) t += " (today only)";
   if (st.in_swim_window) t += " · swimming window now";
   field("swim_today", t);
@@ -276,10 +249,318 @@ async function refresh() {
     en.checked = !!st.enabled;
     en.dataset.applied = JSON.stringify(!!st.enabled);
   }
-  spark(st.history, st.ptt_f);
+  if (st.timezone) chartTZ = st.timezone;
+}
+
+// ---- page 1: temperature chart -------------------------------------------------------
+//
+// Pool and heat pump outlet over the last 24 h by default; ranges 6 h – 7 d;
+// lines can be switched on and off (remembered in this browser). One °F axis.
+// Crosshair + tooltip on hover/touch/arrow keys, a direct label at each line's
+// end, a table view. Refreshes every minute; a refresh keeps the old drawing
+// (faded) until the new data is in.
+
+let chartTZ = undefined; // the robot's time zone, from /api/status
+const CHART_SERIES = {
+  pool: { cls: 1, short: "Pool" },
+  outlet: { cls: 2, short: "Outlet" },
+  air: { cls: 3, short: "Air" },
+  ptt: { cls: 0, short: "Target" }, // reference line
+};
+const chart = {
+  range: "24h",
+  shown: new Set(["pool", "outlet", "ptt"]),
+  data: null,
+  hoverIdx: null,
+};
+
+function store(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { /* private mode */ } }
+function recall(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
+
+function chartInit() {
+  const r = recall("pool.chart.range");
+  if (r && ["6h", "24h", "3d", "7d"].includes(r)) chart.range = r;
+  const s = recall("pool.chart.series");
+  if (Array.isArray(s)) chart.shown = new Set(s);
+  for (const b of $$(".seg [data-range]")) {
+    b.setAttribute("aria-pressed", b.dataset.range === chart.range ? "true" : "false");
+    b.addEventListener("click", () => {
+      chart.range = b.dataset.range;
+      store("pool.chart.range", chart.range);
+      for (const o of $$(".seg [data-range]")) o.setAttribute("aria-pressed", o === b ? "true" : "false");
+      chartLoad();
+    });
+  }
+  const wrap = $("#chart-wrap");
+  wrap.tabIndex = 0;
+  wrap.addEventListener("pointermove", (e) => chartHover(e.clientX));
+  wrap.addEventListener("pointerdown", (e) => chartHover(e.clientX));
+  wrap.addEventListener("pointerleave", () => { chart.hoverIdx = null; chartDrawHover(); });
+  wrap.addEventListener("blur", () => { chart.hoverIdx = null; chartDrawHover(); });
+  wrap.addEventListener("keydown", (e) => {
+    if (!chart.data || !["ArrowLeft", "ArrowRight", "Escape"].includes(e.key)) return;
+    e.preventDefault();
+    const n = chartTimes().length;
+    if (e.key === "Escape") chart.hoverIdx = null;
+    else chart.hoverIdx = Math.max(0, Math.min(n - 1, (chart.hoverIdx ?? n - 1) + (e.key === "ArrowLeft" ? -1 : 1)));
+    chartDrawHover();
+  });
+  $("#chart-table-toggle").addEventListener("click", () => {
+    const t = $("#chart-table");
+    t.hidden = !t.hidden;
+    $("#chart-table-toggle").textContent = t.hidden ? "Show as table" : "Hide table";
+    if (!t.hidden) chartTable();
+  });
+  let resizeTimer;
+  window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(chartRender, 150); });
+  chartLoad();
+  setInterval(() => { if (!document.hidden) chartLoad(); }, 60000);
+}
+
+async function chartLoad() {
+  const wrap = $("#chart-wrap");
+  wrap.classList.add("loading");
+  try {
+    const res = await fetch("/api/history?range=" + encodeURIComponent(chart.range), { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    const d = await res.json();
+    if (d.status !== "ok") throw new Error(d.error || "failed");
+    chart.data = d;
+    if (d.timezone) chartTZ = d.timezone;
+    $("#chart-note").textContent = "Outlet shown only while water flows · updated " + fmtTime(Date.now() / 1000, false);
+  } catch (e) {
+    $("#chart-note").textContent = "History not available: " + e.message;
+  } finally {
+    wrap.classList.remove("loading");
+  }
+  chartLegend();
+  chartRender();
+  if (!$("#chart-table").hidden) chartTable();
+}
+
+function fmtTime(unix, withDay) {
+  const opts = { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone: chartTZ };
+  if (withDay) opts.weekday = "short";
+  try { return new Intl.DateTimeFormat(undefined, opts).format(new Date(unix * 1000)); }
+  catch (e) { return new Date(unix * 1000).toLocaleTimeString(); }
+}
+
+function chartLegend() {
+  const box = $("#chart-legend");
+  box.textContent = "";
+  for (const s of chart.data ? chart.data.series : []) {
+    const meta = CHART_SERIES[s.key];
+    if (!meta) continue;
+    const label = document.createElement("label");
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = chart.shown.has(s.key);
+    cb.addEventListener("change", () => {
+      if (cb.checked) chart.shown.add(s.key); else chart.shown.delete(s.key);
+      store("pool.chart.series", [...chart.shown]);
+      chartRender();
+      if (!$("#chart-table").hidden) chartTable();
+    });
+    const key = document.createElement("span");
+    key.className = "lkey " + (meta.cls ? "k" + meta.cls : "kref dash");
+    const name = document.createElement("span");
+    name.textContent = s.label;
+    label.append(cb, key, name);
+    box.appendChild(label);
+  }
+}
+
+function visibleSeries() {
+  return chart.data ? chart.data.series.filter((s) => chart.shown.has(s.key) && CHART_SERIES[s.key]) : [];
+}
+
+// chartTimes: every step from start to end (the x positions a hover snaps to).
+function chartTimes() {
+  const d = chart.data, out = [];
+  for (let t = d.start; t <= d.end; t += d.step) out.push(t);
+  return out;
+}
+
+function valueAt(series, t) {
+  // points are on the step grid; find an exact match (binary search)
+  const p = series.points;
+  let lo = 0, hi = p.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (p[mid][0] === t) return p[mid][1];
+    if (p[mid][0] < t) lo = mid + 1; else hi = mid - 1;
+  }
+  return null;
+}
+
+function niceStep(span, target) {
+  const raw = span / target, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (raw <= m * mag) return m * mag;
+  return 10 * mag;
+}
+
+const NS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs, parent) {
+  const el = document.createElementNS(NS, tag);
+  for (const k in attrs) el.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(el);
+  return el;
+}
+
+function chartGeom() {
+  const wrap = $("#chart-wrap");
+  const w = wrap.clientWidth, h = wrap.clientHeight;
+  const narrow = w < 480;
+  const m = { l: 36, r: narrow ? 56 : 92, t: 10, b: 22 };
+  const d = chart.data, vis = visibleSeries();
+  let lo = Infinity, hi = -Infinity;
+  for (const s of vis) for (const [, v] of s.points) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  if (!isFinite(lo)) { lo = 80; hi = 90; }
+  if (hi - lo < 4) { const mid = (hi + lo) / 2; lo = mid - 2; hi = mid + 2; }
+  const ystep = niceStep(hi - lo, 4);
+  lo = Math.floor((lo - 0.5) / ystep) * ystep;
+  hi = Math.ceil((hi + 0.5) / ystep) * ystep;
+  const x = (t) => m.l + ((t - d.start) / Math.max(1, d.end - d.start)) * (w - m.l - m.r);
+  const y = (v) => m.t + (1 - (v - lo) / (hi - lo)) * (h - m.t - m.b);
+  return { w, h, m, x, y, lo, hi, ystep, narrow };
+}
+
+function chartRender() {
+  const svg = $("#chart");
+  svg.textContent = "";
+  const d = chart.data;
+  if (!d) return;
+  const g = chartGeom();
+  svg.setAttribute("viewBox", `0 0 ${g.w} ${g.h}`);
+  const vis = visibleSeries();
+  const names = vis.map((s) => s.label).join(", ");
+  svg.setAttribute("aria-label", `${names || "No lines"}, °F, ${chart.range}`);
+
+  // Grid and y axis (°F).
+  const grid = svgEl("g", { class: "grid" }, svg);
+  const axis = svgEl("g", { class: "axis" }, svg);
+  for (let v = g.lo; v <= g.hi + 1e-9; v += g.ystep) {
+    svgEl("line", { x1: g.m.l, x2: g.w - g.m.r, y1: g.y(v), y2: g.y(v) }, grid);
+    const t = svgEl("text", { x: g.m.l - 6, y: g.y(v) + 4, "text-anchor": "end" }, axis);
+    t.textContent = `${+v.toFixed(1)}°`;
+  }
+  // x axis: ticks on whole hours/days in the robot's time zone.
+  const span = d.end - d.start;
+  const every = span <= 6 * 3600 ? 3600 : span <= 24 * 3600 ? 3 * 3600 : span <= 72 * 3600 ? 12 * 3600 : 24 * 3600;
+  const ticks = [];
+  for (let t = Math.ceil(d.start / 900) * 900; t <= d.end; t += 900) {
+    const hm = fmtTime(t, false); // HH:MM in the robot's zone
+    const [hh, mm] = hm.split(":").map(Number);
+    if (mm !== 0) continue;
+    if ((hh * 3600) % every === 0 || (every === 24 * 3600 && hh === 0)) ticks.push(t);
+  }
+  let lastX = -Infinity;
+  for (const t of ticks) {
+    const xx = g.x(t);
+    if (xx - lastX < (g.narrow ? 44 : 52) || xx > g.w - g.m.r) continue;
+    lastX = xx;
+    svgEl("line", { x1: xx, x2: xx, y1: g.m.t, y2: g.h - g.m.b }, grid);
+    const label = svgEl("text", { x: xx, y: g.h - 6, "text-anchor": "middle" }, axis);
+    const hm = fmtTime(t, false);
+    label.textContent = every >= 12 * 3600 && hm === "00:00" ? fmtTime(t, true).split(" ")[0] : hm;
+  }
+
+  // Lines: break where data is missing (longer than 2.5 steps).
+  const ends = [];
+  for (const s of vis) {
+    const meta = CHART_SERIES[s.key];
+    let path = "", prev = null;
+    for (const [t, v] of s.points) {
+      const cmd = prev !== null && t - prev <= 2.5 * d.step ? "L" : "M";
+      path += `${cmd}${g.x(t).toFixed(1)},${g.y(v).toFixed(1)}`;
+      prev = t;
+    }
+    if (!path) continue;
+    svgEl("path", { d: path, class: meta.cls ? `series s${meta.cls}` : "ref" }, svg);
+    const last = s.points[s.points.length - 1];
+    ends.push({ y: g.y(last[1]), text: `${meta.short} ${last[1].toFixed(1)}°` });
+  }
+  // Direct labels at the right end, nudged apart.
+  ends.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < ends.length; i++) if (ends[i].y - ends[i - 1].y < 13) ends[i].y = ends[i - 1].y + 13;
+  for (const e of ends) {
+    const t = svgEl("text", { x: g.w - g.m.r + 6, y: e.y + 4, class: "end-label" }, svg);
+    t.textContent = g.narrow ? e.text.replace(/^\S+ /, "") : e.text;
+  }
+  svgEl("g", { id: "chart-hover" }, svg);
+  chartDrawHover();
+}
+
+function chartHover(clientX) {
+  if (!chart.data) return;
+  const wrap = $("#chart-wrap"), g = chartGeom();
+  const px = clientX - wrap.getBoundingClientRect().left;
+  const frac = (px - g.m.l) / Math.max(1, g.w - g.m.l - g.m.r);
+  const n = chartTimes().length;
+  chart.hoverIdx = Math.max(0, Math.min(n - 1, Math.round(frac * (n - 1))));
+  chartDrawHover();
+}
+
+function chartDrawHover() {
+  const layer = $("#chart-hover"), tip = $("#chart-tip");
+  if (!layer) return;
+  layer.textContent = "";
+  if (chart.hoverIdx === null || !chart.data) { tip.hidden = true; return; }
+  const g = chartGeom();
+  const t = chartTimes()[chart.hoverIdx];
+  const xx = g.x(t);
+  svgEl("line", { x1: xx, x2: xx, y1: g.m.t, y2: g.h - g.m.b, class: "crosshair" }, layer);
+  tip.textContent = "";
+  const head = document.createElement("div");
+  head.className = "t";
+  head.textContent = fmtTime(t, chart.range !== "6h" && chart.range !== "24h");
+  tip.appendChild(head);
+  for (const s of visibleSeries()) {
+    const meta = CHART_SERIES[s.key], v = valueAt(s, t);
+    if (v !== null && meta.cls) svgEl("circle", { cx: xx, cy: g.y(v), r: 4, class: `dot d${meta.cls}` }, layer);
+    const row = document.createElement("div");
+    row.className = "r";
+    const key = document.createElement("span");
+    key.className = "lkey " + (meta.cls ? "k" + meta.cls : "kref dash");
+    const val = document.createElement("b");
+    val.textContent = v === null ? "–" : `${v.toFixed(1)}°F`;
+    const name = document.createElement("span");
+    name.textContent = s.label;
+    row.append(key, val, name);
+    tip.appendChild(row);
+  }
+  tip.hidden = false;
+  const tw = tip.offsetWidth;
+  tip.style.left = `${xx + 12 + tw > g.w ? Math.max(0, xx - 12 - tw) : xx + 12}px`;
+}
+
+function chartTable() {
+  const box = $("#chart-table");
+  box.textContent = "";
+  if (!chart.data) return;
+  const vis = visibleSeries();
+  const table = document.createElement("table");
+  const head = table.createTHead().insertRow();
+  for (const h of ["Time", ...vis.map((s) => s.label + " °F")]) {
+    const th = document.createElement("th");
+    th.textContent = h;
+    head.appendChild(th);
+  }
+  const body = table.createTBody();
+  const every = chart.range === "6h" ? 900 : 3600; // a row every 15 min / hour
+  const times = chartTimes().filter((t) => t % every === 0).reverse();
+  for (const t of times) {
+    const vals = vis.map((s) => valueAt(s, t));
+    if (vals.every((v) => v === null)) continue;
+    const tr = body.insertRow();
+    tr.insertCell().textContent = fmtTime(t, chart.range !== "6h" && chart.range !== "24h");
+    for (const v of vals) tr.insertCell().textContent = v === null ? "–" : v.toFixed(1);
+  }
+  box.appendChild(table);
 }
 
 if (page === "pool") {
+  chartInit();
   $("#no-swim-today").addEventListener("click", async () => {
     if (await post("/api/today", { windows: [] })) refresh();
   });

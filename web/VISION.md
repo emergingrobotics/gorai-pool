@@ -46,7 +46,8 @@ Mobile-first, one column, big targets. Top to bottom:
    - What the robot is doing, in words: *Idle*, *Heating for the 14:00 swim (pre-heat,
      ready ~13:40)*, *Heating*, *Sampling*, *Off — robot disabled*.
    - Pump (program, flow), heat pump (on/heating, compressor %).
-   - A 24-hour pool-temperature sparkline from VictoriaMetrics.
+   - A temperature chart from VictoriaMetrics (built: pool and heat pump outlet, last 24
+     hours by default, ranges up to 7 days, refreshed every minute).
    - Robot health: last message age; a red banner if the robot, pump or heat pump is
      offline, or an alert is firing.
 2. **Robot: On / Off.** The first control, deliberately. Off means hands-off (below).

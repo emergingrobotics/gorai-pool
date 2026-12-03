@@ -35,10 +35,8 @@ type Server struct {
 	now    func() time.Time
 	runCmd func(ctx context.Context, argv []string) ([]byte, error)
 
-	histMu     sync.Mutex
-	hist       []Point
-	histAt     time.Time
-	histBusy   bool
+	charts     chartCache
+	started    time.Time // when the site started: the robot's state takes up to a minute to arrive
 	alertsMu   sync.Mutex
 	alerts     []string
 	alertsAt   time.Time
@@ -55,7 +53,7 @@ func newServer(cfg *Config, auth *Auth, store *Store, robot Robot, log *slog.Log
 	if err != nil {
 		return nil, err
 	}
-	return &Server{cfg: cfg, auth: auth, store: store, robot: robot, log: log, pages: pages, now: time.Now,
+	return &Server{cfg: cfg, auth: auth, store: store, robot: robot, log: log, pages: pages, now: time.Now, started: time.Now(),
 		runCmd: func(ctx context.Context, argv []string) ([]byte, error) {
 			return exec.CommandContext(ctx, argv[0], argv[1:]...).CombinedOutput()
 		}}, nil
@@ -73,6 +71,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /settings", s.page("settings"))
 	mux.HandleFunc("GET /api/status", s.api(s.handleStatus))
 	mux.HandleFunc("GET /api/versions", s.api(s.handleVersions))
+	mux.HandleFunc("GET /api/history", s.api(s.handleHistory))
 	mux.HandleFunc("POST /api/setting", s.change(s.handleSetting))
 	mux.HandleFunc("POST /api/today", s.change(s.handleToday))
 	mux.HandleFunc("POST /api/preheat-today", s.change(s.handlePreheatToday))
@@ -456,9 +455,8 @@ func (s *Server) handleStatus(r *http.Request, sess *session) (any, int) {
 	if err != nil {
 		return errReply(http.StatusInternalServerError, "cannot read robot.json: %v", err)
 	}
-	st := buildStatus(s.now(), s.robot.Latest(), vals)
+	st := buildStatus(s.now(), s.robot.Latest(), vals, s.started)
 	st["user"] = sess.email
-	st["history"] = s.history(r.Context())
 	alerts := s.firing(r.Context())
 	st["alerts"] = alerts
 	if len(alerts) > 0 {
@@ -467,39 +465,8 @@ func (s *Server) handleStatus(r *http.Request, sess *session) (any, int) {
 	return st, http.StatusOK
 }
 
-// history and firing answer from a cache and refresh it in the background,
-// one refresh at a time, so a slow VictoriaMetrics or vmalert never holds up
-// the status (the first answer after start may be empty).
-func (s *Server) history(_ context.Context) []Point {
-	s.histMu.Lock()
-	defer s.histMu.Unlock()
-	if !s.histBusy && (s.hist == nil || s.now().Sub(s.histAt) >= 5*time.Minute) {
-		s.histBusy = true
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			h, err := s.robot.History(ctx)
-			if err != nil {
-				s.log.Warn("pool history", "error", err)
-			}
-			s.histMu.Lock()
-			defer s.histMu.Unlock()
-			s.histBusy = false
-			if err == nil {
-				if h == nil {
-					h = []Point{}
-				}
-				s.hist = h
-			}
-			s.histAt = s.now()
-		}()
-	}
-	if s.hist == nil {
-		return []Point{}
-	}
-	return s.hist
-}
-
+// firing answers from a cache and refreshes it in the background, one
+// refresh at a time, so a slow vmalert never holds up the status.
 func (s *Server) firing(_ context.Context) []string {
 	s.alertsMu.Lock()
 	defer s.alertsMu.Unlock()
@@ -536,7 +503,7 @@ func num(v any) (float64, bool) {
 }
 
 // buildStatus turns the robot's latest messages into what page 1 shows.
-func buildStatus(now time.Time, latest map[string]Reading, vals map[string]any) map[string]any {
+func buildStatus(now time.Time, latest map[string]Reading, vals map[string]any, started time.Time) map[string]any {
 	tz, _ := vals["timezone"].(string)
 	loc, err := time.LoadLocation(tz)
 	if err != nil || tz == "" {
@@ -560,9 +527,9 @@ func buildStatus(now time.Time, latest map[string]Reading, vals map[string]any) 
 	out["enabled"] = enabled
 
 	// Robot health.
-	if th == nil {
+	if th == nil && now.Sub(started) > 2*time.Minute {
 		problems = append(problems, "No word from the robot since the site started: is it running?")
-	} else if age := now.Sub(latest["thermostat"].At); age > 3*time.Minute {
+	} else if age := now.Sub(latest["thermostat"].At); th != nil && age > 3*time.Minute {
 		problems = append(problems, fmt.Sprintf("No word from the robot for %s: is it running?", age.Round(time.Minute)))
 	}
 	if hp != nil && hp["online"] == false {
@@ -634,7 +601,7 @@ func buildStatus(now time.Time, latest map[string]Reading, vals map[string]any) 
 	case running:
 		doing = "Pump running (" + program + ")"
 	case th == nil:
-		doing = "Unknown"
+		doing = "Waiting for the robot…"
 	default:
 		doing = "Idle"
 	}

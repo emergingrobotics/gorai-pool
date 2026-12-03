@@ -1,7 +1,7 @@
 package main
 
 // The robot, seen from the site: the latest state from its NATS subjects,
-// commands (request/reply), the pool temperature history from VictoriaMetrics
+// commands (request/reply), temperature history from VictoriaMetrics
 // and firing alerts from vmalert. Everything is on localhost.
 
 import (
@@ -23,7 +23,7 @@ type Robot interface {
 	Command(ctx context.Context, subject string, payload map[string]any) (map[string]any, error)
 	Latest() map[string]Reading
 	Event(kind string, fields map[string]any)
-	History(ctx context.Context) ([]Point, error)
+	Series(ctx context.Context, query string, start, end time.Time, step time.Duration) ([][2]float64, error)
 	Alerts(ctx context.Context) ([]string, error)
 }
 
@@ -31,12 +31,6 @@ type Robot interface {
 type Reading struct {
 	Data map[string]any `json:"data"`
 	At   time.Time      `json:"at"`
-}
-
-// Point is one pool temperature, °F.
-type Point struct {
-	T int64   `json:"t"` // Unix seconds
-	F float64 `json:"f"`
 }
 
 // watched subjects, by the short name the status uses.
@@ -125,14 +119,14 @@ func (r *natsRobot) Event(kind string, fields map[string]any) {
 	_ = r.nc.Publish(webEventSubject, b)
 }
 
-// History is the last 24 hours of trusted pool temperatures, 15-minute steps.
-func (r *natsRobot) History(ctx context.Context) ([]Point, error) {
-	now := time.Now()
+// Series runs a PromQL range query and returns its first series as
+// [unix seconds, value] pairs (no series: none).
+func (r *natsRobot) Series(ctx context.Context, query string, start, end time.Time, step time.Duration) ([][2]float64, error) {
 	q := url.Values{
-		"query": {"max_over_time(thermostat_pool_temp_c[15m])"},
-		"start": {strconv.FormatInt(now.Add(-24*time.Hour).Unix(), 10)},
-		"end":   {strconv.FormatInt(now.Unix(), 10)},
-		"step":  {"900"},
+		"query": {query},
+		"start": {strconv.FormatInt(start.Unix(), 10)},
+		"end":   {strconv.FormatInt(end.Unix(), 10)},
+		"step":  {strconv.FormatInt(int64(step.Seconds()), 10)},
 	}
 	var resp struct {
 		Data struct {
@@ -144,18 +138,18 @@ func (r *natsRobot) History(ctx context.Context) ([]Point, error) {
 	if err := r.getJSON(ctx, r.vmURL+"/api/v1/query_range?"+q.Encode(), &resp); err != nil {
 		return nil, err
 	}
-	var out []Point
+	var out [][2]float64
 	if len(resp.Data.Result) == 0 {
 		return out, nil
 	}
 	for _, v := range resp.Data.Result[0].Values {
 		ts, _ := v[0].(float64)
-		s, _ := v[1].(string)
-		c, err := strconv.ParseFloat(s, 64)
+		str, _ := v[1].(string)
+		f, err := strconv.ParseFloat(str, 64)
 		if err != nil {
 			continue
 		}
-		out = append(out, Point{T: int64(ts), F: round(cToF(c), 0.1)})
+		out = append(out, [2]float64{ts, f})
 	}
 	return out, nil
 }

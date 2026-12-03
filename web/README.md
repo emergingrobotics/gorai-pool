@@ -6,7 +6,11 @@ Cognito user pool.
 
 ## Pages
 
-- **Pool** (`/`): the pool's temperature and a 24-hour chart, what the robot is doing,
+- **Pool** (`/`): the pool's temperature, what the robot is doing, a **temperature chart**
+  (pool and heat pump outlet over the last 24 hours by default; 6 h – 7 d; air and the
+  swimming temperature can be switched on; crosshair tooltip, table view, refreshed every
+  minute; the outlet is drawn only while water flows, since otherwise it is water standing
+  in the heat pump; `GET /api/history?range=24h`, cached a minute),
   problems (robot silent, pump or heat pump offline, firing alerts), and the controls people
   use: **robot on/off**, **swimming temperature**, **today's swimming** (no swimming today,
   different times today, back to normal, skip pre-heat today), **every day's swimming

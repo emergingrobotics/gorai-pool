@@ -24,6 +24,7 @@ type fakeRobot struct {
 	events   []string
 	latest   map[string]Reading
 	restarts int
+	queries  []string
 }
 
 func (f *fakeRobot) Command(_ context.Context, subject string, payload map[string]any) (map[string]any, error) {
@@ -46,7 +47,15 @@ func (f *fakeRobot) Event(kind string, _ map[string]any) {
 	f.events = append(f.events, kind)
 	f.mu.Unlock()
 }
-func (f *fakeRobot) History(context.Context) ([]Point, error) { return []Point{{T: 1, F: 83}}, nil }
+func (f *fakeRobot) Series(_ context.Context, query string, start, end time.Time, step time.Duration) ([][2]float64, error) {
+	f.mu.Lock()
+	f.queries = append(f.queries, query)
+	f.mu.Unlock()
+	if strings.Contains(query, "pool_temp_c") {
+		return [][2]float64{{float64(start.Unix()), 28.5}, {float64(end.Unix()), 29}}, nil
+	}
+	return nil, nil
+}
 func (f *fakeRobot) Alerts(context.Context) ([]string, error) { return nil, nil }
 func (f *fakeRobot) commands() []string {
 	f.mu.Lock()
@@ -275,7 +284,7 @@ func TestStatusWords(t *testing.T) {
 		"heat_pump": {At: now, Data: map[string]any{"power": true, "online": false, "compressor_running": true, "compressor_speed_pct": 82.4}},
 		"pump":      {At: now, Data: map[string]any{"running": true, "active_program_name": "TemperatureUp", "flow_gpm": 30.2}},
 	}
-	st := buildStatus(now, latest, map[string]any{"timezone": "America/Regina", "preheat": true})
+	st := buildStatus(now, latest, map[string]any{"timezone": "America/Regina", "preheat": true}, now.Add(-time.Hour))
 	if st["doing"] != "Pre-heating for the 14:00 swim" {
 		t.Errorf("doing = %v", st["doing"])
 	}
@@ -286,10 +295,10 @@ func TestStatusWords(t *testing.T) {
 		t.Errorf("problems = %v", probs)
 	}
 	latest["thermostat"].Data["enabled"] = false
-	if st := buildStatus(now, latest, map[string]any{}); !strings.HasPrefix(st["doing"].(string), "Off") {
+	if st := buildStatus(now, latest, map[string]any{}, now.Add(-time.Hour)); !strings.HasPrefix(st["doing"].(string), "Off") {
 		t.Errorf("doing while disabled = %v", st["doing"])
 	}
-	if st := buildStatus(now.Add(10*time.Minute), latest, map[string]any{}); !strings.Contains(strings.Join(st["problems"].([]string), " "), "No word from the robot") {
+	if st := buildStatus(now.Add(10*time.Minute), latest, map[string]any{}, now.Add(-time.Hour)); !strings.Contains(strings.Join(st["problems"].([]string), " "), "No word from the robot") {
 		t.Errorf("stale robot not reported: %v", st["problems"])
 	}
 }
@@ -394,5 +403,61 @@ func TestLogoutNeedsToken(t *testing.T) {
 	}
 	if code, _ := s.get("/api/status"); code != http.StatusUnauthorized {
 		t.Fatal("still logged in after logout")
+	}
+}
+
+func TestHistory(t *testing.T) {
+	s := newSite(t)
+	if code, _ := s.get("/api/history"); code != http.StatusUnauthorized {
+		t.Fatalf("history without login = %d", code)
+	}
+	s.login()
+	code, body := s.get("/api/history?range=6h")
+	if code != 200 {
+		t.Fatalf("history = %d %s", code, body)
+	}
+	var out struct {
+		Range, Timezone string
+		Step            int
+		Series          []SeriesData
+	}
+	json.Unmarshal([]byte(body), &out)
+	if out.Range != "6h" || out.Step != 120 || out.Timezone != "America/Regina" || len(out.Series) != 4 {
+		t.Fatalf("history = %s", body)
+	}
+	if out.Series[0].Key != "pool" || len(out.Series[0].Points) != 2 || out.Series[0].Points[0][1] != 83.3 {
+		t.Fatalf("pool series = %+v (want °F, 28.5 °C = 83.3 °F)", out.Series[0])
+	}
+	if out.Series[1].Key != "outlet" || out.Series[1].Points == nil {
+		t.Fatalf("outlet series = %+v (want an empty list, not null)", out.Series[1])
+	}
+	s.robot.mu.Lock()
+	q := strings.Join(s.robot.queries, "\n")
+	s.robot.mu.Unlock()
+	if !strings.Contains(q, "heat_pump_water_flowing[2m]") || !strings.Contains(q, "thermostat_pool_temp_c[2m]") {
+		t.Fatalf("queries = %s", q)
+	}
+	// Cached for a minute: a second request does not query again.
+	n := len(s.robot.queries)
+	s.get("/api/history?range=6h")
+	if len(s.robot.queries) != n {
+		t.Fatal("history was not cached")
+	}
+	if code, _ := s.get("/api/history?range=1y"); code != http.StatusBadRequest {
+		t.Fatal("an unknown range was accepted")
+	}
+}
+
+// Just after the site starts, the robot's first state may not be in yet:
+// that is not a problem to show.
+func TestStatusRightAfterStart(t *testing.T) {
+	now := time.Now()
+	st := buildStatus(now, map[string]Reading{}, map[string]any{}, now.Add(-10*time.Second))
+	if len(st["problems"].([]string)) != 0 || st["doing"] != "Waiting for the robot…" {
+		t.Fatalf("status = %v", st)
+	}
+	st = buildStatus(now, map[string]Reading{}, map[string]any{}, now.Add(-5*time.Minute))
+	if len(st["problems"].([]string)) != 1 {
+		t.Fatalf("no warning 5 minutes in: %v", st["problems"])
 	}
 }
