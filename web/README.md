@@ -50,7 +50,7 @@ keeps them in KV until midnight; they are not versions of `robot.json`.
 /etc/gorai-pool/web.env             POOL_WEB_* settings incl. the Cognito client secret (root:gorai-web 0640)
 /etc/polkit-1/rules.d/50-gorai-pool-web.rules
 /etc/caddy/Caddyfile                pool.emergingrobotics.ai -> 127.0.0.1:8090
-/data/gorai-pool/caddy/             certificates
+/var/lib/caddy/                     certificates (Caddy)
 ```
 
 A deploy (`make aws-install`, `make deploy`) runs `pool-web render <release robot.json>`:

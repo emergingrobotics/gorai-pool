@@ -69,13 +69,14 @@
 #   WEB_USER           gorai-web             (system user the site runs as; DEPLOY_USER joins its group)
 #   WEB_PORT           8090                  (127.0.0.1; Caddy proxies to it)
 #   CADDY_VERSION      2.11.9
+#   CADDY_DATA         /var/lib/caddy        (certificates; not under DATA_DIR, which is the robot's)
 # With pool-web installed, robot.json lives in /opt/gorai-pool/conf/ (owned by
 # WEB_USER; /opt/gorai-pool/robot.json links to it) with every earlier version in
 # conf/versions/, and a release's robot.json is merged with the settings people
 # changed on the site (pool-web render) instead of replacing them. The site's
 # settings are the POOL_WEB_* lines of ROBOT_ENV (-> /etc/gorai-pool/web.env);
 # with POOL_WEB_BASE_URL=https://<host>, Caddy serves <host> on ports 80/443
-# with a Let's Encrypt certificate (data in DATA_DIR/caddy).
+# with a Let's Encrypt certificate (kept in CADDY_DATA).
 #
 # The robot can run only once its binary, robot.json and env file are in place;
 # until then the rest runs on its own.
@@ -111,6 +112,7 @@ fi
 WEB_USER=${WEB_USER:-gorai-web}
 WEB_PORT=${WEB_PORT:-8090}
 CADDY_VERSION=${CADDY_VERSION:-2.11.9}
+CADDY_DATA=${CADDY_DATA:-/var/lib/caddy}
 RELEASE_VERSION=
 if [ -n "$ROBOT_CONFIG" ] && [ -f "$(dirname "$ROBOT_CONFIG")/VERSION" ]; then
 	RELEASE_VERSION=$(head -1 "$(dirname "$ROBOT_CONFIG")/VERSION")
@@ -765,8 +767,8 @@ RULES_END
 	else
 		log "caddy $CADDY_VERSION already installed"
 	fi
-	id caddy >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$DATA_DIR/caddy" --shell /usr/sbin/nologin caddy
-	install -d -m 0750 -o caddy -g caddy "$DATA_DIR/caddy"
+	id caddy >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$CADDY_DATA" --shell /usr/sbin/nologin caddy
+	install -d -m 0750 -o caddy -g caddy "$CADDY_DATA"
 	install -d -m 0755 "$CADDY_DIR"
 	cat >"$WORK/Caddyfile" <<CADDY_END
 # Managed by gorai-pool scripts/install-services.sh; edits are overwritten.
@@ -793,13 +795,13 @@ Description=Caddy: HTTPS for the gorai-pool web site ($WEB_HOST)
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
-RequiresMountsFor=$DATA_DIR/caddy
+RequiresMountsFor=$CADDY_DATA
 
 [Service]
 Type=notify
 User=caddy
 Group=caddy
-Environment=XDG_DATA_HOME=$DATA_DIR/caddy XDG_CONFIG_HOME=$DATA_DIR/caddy
+Environment=XDG_DATA_HOME=$CADDY_DATA XDG_CONFIG_HOME=$CADDY_DATA
 ExecStart=$BIN_DIR/caddy run --environ --config $CADDY_DIR/Caddyfile --adapter caddyfile
 TimeoutStopSec=10
 Restart=always
@@ -809,7 +811,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=$DATA_DIR/caddy
+ReadWritePaths=$CADDY_DATA
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
