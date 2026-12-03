@@ -23,7 +23,7 @@ type Config struct {
 	VMAlertURL   string // VMALERT_URL, default http://127.0.0.1:8880 ("none" = no alert banner)
 	RobotDir     string // POOL_WEB_ROBOT_DIR, default /opt/gorai-pool/conf (robot.json and its versions)
 	RobotBin     string // POOL_WEB_ROBOT_BIN, default /opt/gorai-pool/gorai-pool ("none" = skip checks: previews)
-	RestartCmd   string // POOL_WEB_RESTART_CMD, default "systemctl restart gorai-pool.service"
+	RestartCmd   string // POOL_WEB_RESTART_CMD, default "systemctl --no-block restart gorai-pool.service"
 	ReadOnly     bool   // POOL_WEB_READONLY=1: a preview that changes nothing
 }
 
@@ -47,7 +47,7 @@ func loadConfig() (*Config, error) {
 		VMURL:        strings.TrimSuffix(env("VM_URL", "http://127.0.0.1:8428"), "/"),
 		VMAlertURL:   strings.TrimSuffix(env("VMALERT_URL", "http://127.0.0.1:8880"), "/"),
 		RobotDir:     env("POOL_WEB_ROBOT_DIR", "/opt/gorai-pool/conf"),
-		RestartCmd:   env("POOL_WEB_RESTART_CMD", "systemctl restart gorai-pool.service"),
+		RestartCmd:   env("POOL_WEB_RESTART_CMD", "systemctl --no-block restart gorai-pool.service"),
 		ReadOnly:     env("POOL_WEB_READONLY", "") == "1",
 	}
 	c.RobotBin = env("POOL_WEB_ROBOT_BIN", "/opt/gorai-pool/gorai-pool")
@@ -69,9 +69,14 @@ func (c *Config) check() error {
 		return fmt.Errorf("POOL_WEB_LISTEN %q: %w", c.Listen, err)
 	}
 	if c.DevUser != "" {
-		// Never on a real site: only for a browser on this machine.
+		// Never on a real site: only for a browser on this machine, and only
+		// listening where nothing else can reach it.
 		if u.Scheme != "http" || (u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1") {
 			return errors.New("POOL_WEB_DEV_USER (no login) works only with POOL_WEB_BASE_URL=http://localhost:<port>")
+		}
+		host, _, _ := net.SplitHostPort(c.Listen)
+		if ip := net.ParseIP(host); host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return fmt.Errorf("POOL_WEB_DEV_USER (no login) needs POOL_WEB_LISTEN on 127.0.0.1, not %q", c.Listen)
 		}
 		return nil
 	}

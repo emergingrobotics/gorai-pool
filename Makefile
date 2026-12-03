@@ -41,10 +41,16 @@ AWS_POOL = aws --profile $(POOL_AWS_PROFILE) --region $(POOL_AWS_REGION)
 POOL_BUCKET = $(or $(POOL_RELEASE_BUCKET),er-gorai-pool-$$($(AWS_POOL) sts get-caller-identity --query Account --output text))
 AWS_SSM = POOL_AWS_PROFILE=$(POOL_AWS_PROFILE) POOL_AWS_REGION=$(POOL_AWS_REGION) POOL_INSTANCE_NAME=$(POOL_INSTANCE_NAME) scripts/aws-ssm.sh
 
-# Bus for watch / sample-now / swim-today: HOST=nano1 for the pool host (port 4222),
-# or without HOST the local Docker test stack (NATS_PORT in .envrc).
+# Bus for watch / sample-now / swim-today / web-run: HOST=<pool host> (ssh name or
+# ZeroTier address), or without HOST the local Docker test stack (NATS_PORT in
+# .envrc). The pool host's NATS and VictoriaMetrics listen on its 127.0.0.1 only,
+# so with HOST the tools go through an ssh tunnel (scripts/via-tunnel.sh).
 HOST ?=
-TOOL_NATS = $(if $(HOST),nats://$(HOST):4222,nats://localhost:$(or $(call envrc,NATS_PORT),4222))
+TUNNEL_NATS_PORT ?= 14222
+TUNNEL_VM_PORT   ?= 18428
+TOOL_NATS = $(if $(HOST),nats://127.0.0.1:$(TUNNEL_NATS_PORT),nats://localhost:$(or $(call envrc,NATS_PORT),4222))
+TOOL_VM   = $(if $(HOST),http://127.0.0.1:$(TUNNEL_VM_PORT),http://localhost:$(or $(call envrc,VM_PORT),8428))
+VIA       = TUNNEL_NATS_PORT=$(TUNNEL_NATS_PORT) TUNNEL_VM_PORT=$(TUNNEL_VM_PORT) scripts/via-tunnel.sh "$(HOST)"
 
 # Docker is for local testing only; the pool host runs systemd services
 # (install-services, deploy). .envrc (direnv style, `export KEY=value`) feeds both
@@ -53,7 +59,7 @@ COMPOSE := docker compose --env-file .envrc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs uninstall-services alerts-check aws-env aws-publish aws-install aws-start aws-stop aws-status aws-alerts aws-test-alert aws-web-cognito aws-ports web-test web-run clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs uninstall-services alerts-check aws-env aws-publish aws-install aws-start aws-stop aws-status aws-alerts aws-test-alert aws-web-cognito aws-ports web-test web-run tunnel clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -98,14 +104,19 @@ stack-down: ## Local test: stop the Docker stack (data stays in ./data)
 stack-logs: ## Local test: follow the Docker robot's logs
 	$(COMPOSE) logs -f --tail=100 robot
 
+tunnel: ## Bring a pool host's NATS (localhost:14222) and vmui (http://localhost:18428/vmui) here until Ctrl-C: make tunnel HOST=172.23.23.249
+	@test -n "$(HOST)" || { echo "make tunnel HOST=<pool host>"; exit 1; }
+	@echo "NATS: $(TOOL_NATS)   vmui: $(TOOL_VM)/vmui   (Ctrl-C to close)"
+	@$(VIA) sleep infinity
+
 watch: ## Live view of the bus (pump, heat pump, samples, problems); HOST=nano1 for the deploy host
-	@TZ=$$(sed -nE 's/.*"timezone": *"([^"]+)".*/\1/p' $(ROBOT_CONFIG) | head -1) GOWORK=off go run ./cmd/pool-watch -nats $(TOOL_NATS)
+	@TZ=$$(sed -nE 's/.*"timezone": *"([^"]+)".*/\1/p' $(ROBOT_CONFIG) | head -1) GOWORK=off $(VIA) go run ./cmd/pool-watch -nats $(TOOL_NATS)
 
 sample-now: ## Run a pool sample now and watch it; HOST=nano1 for the deploy host
-	@GOWORK=off go run ./cmd/sample-now -nats $(TOOL_NATS)
+	@GOWORK=off $(VIA) go run ./cmd/sample-now -nats $(TOOL_NATS)
 
 swim-today: ## Swim window for today only: make swim-today HOST=nano1 W=12:00-14:00 (W=none, W=clear; no W shows it)
-	@GOWORK=off go run ./cmd/swim-today -nats $(TOOL_NATS) $(W)
+	@GOWORK=off $(VIA) go run ./cmd/swim-today -nats $(TOOL_NATS) $(W)
 
 stack-status: ## Local test: containers and what is being recorded
 	@$(COMPOSE) ps --format '  {{.Service}}: {{.State}} ({{.Status}})'
@@ -136,13 +147,15 @@ deploy: build-cross ## Update the robot on GORAI_POOL_HOST (binary + robot.json,
 	scp -q $(CROSS_BINARY) $(GORAI_POOL_HOST):$(ROBOT_DIR)/gorai-pool.new
 	scp -q $(ROBOT_CONFIG) $(GORAI_POOL_HOST):$(ROBOT_DIR)/robot.new.json
 	ssh $(GORAI_POOL_HOST) 'set -e; cd $(ROBOT_DIR); chmod 0755 gorai-pool.new; \
-		./gorai-pool.new validate robot.new.json >/dev/null || { ./gorai-pool.new validate robot.new.json; rm -f gorai-pool.new robot.new.json; exit 1; }; \
-		./gorai-pool.new check-config robot.new.json >/dev/null || { ./gorai-pool.new check-config robot.new.json; rm -f gorai-pool.new robot.new.json; exit 1; }; \
-		mv -f gorai-pool.new gorai-pool; \
+		fail() { rm -f gorai-pool.new robot.new.json; exit 1; }; \
+		./gorai-pool.new validate robot.new.json >/dev/null || { ./gorai-pool.new validate robot.new.json; fail; }; \
+		./gorai-pool.new check-config robot.new.json >/dev/null || { ./gorai-pool.new check-config robot.new.json; fail; }; \
 		if [ -d conf ] && command -v pool-web >/dev/null; then \
-			POOL_WEB_ROBOT_DIR=$(ROBOT_DIR)/conf POOL_WEB_ROBOT_BIN=$(ROBOT_DIR)/gorai-pool pool-web render robot.new.json "make deploy $(shell git describe --always --dirty)"; \
+			POOL_WEB_ROBOT_DIR=$(ROBOT_DIR)/conf POOL_WEB_ROBOT_BIN=$(ROBOT_DIR)/gorai-pool.new \
+				pool-web render robot.new.json "make deploy $(shell git describe --always --dirty)" || fail; \
 			rm -f robot.new.json; \
 		else mv -f robot.new.json robot.json; fi; \
+		mv -f gorai-pool.new gorai-pool; \
 		echo "restarting gorai-pool (a running sample gets up to 3m to finish)"; \
 		sudo -n systemctl restart gorai-pool.service; sleep 5; \
 		systemctl is-active --quiet gorai-pool.service || { journalctl -u gorai-pool -n 30 --no-pager; exit 1; }; \
@@ -182,9 +195,13 @@ uninstall-services: ## Remove the whole stack + data from UNINSTALL_HOST=<host> 
 aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins and ALERT_* delivery settings from .envrc in SSM (POOL_ENV_PARAMETER; keeps the web site's POOL_WEB_* lines)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
 	@f=$$(mktemp); trap 'rm -f "$$f"' EXIT; chmod 600 "$$f"; \
-	sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((PENTAIR|AQUATEMP|ALERT|POOL_WEB)_[A-Z0-9_]+=.*)$$/\2/p' .envrc | grep -v '^PENTAIR_TOKEN_FILE=' > "$$f"; \
-	grep -q '^POOL_WEB_' "$$f" || { $(AWS_POOL) ssm get-parameter --name $(POOL_ENV_PARAMETER) --with-decryption \
-		--query Parameter.Value --output text 2>/dev/null | grep '^POOL_WEB_' >> "$$f" || true; }; \
+	sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((PENTAIR|AQUATEMP|ALERT|POOL_WEB)_[A-Z0-9_]+=.*)$$/\2/p' .envrc | \
+		grep -vE '^(PENTAIR_TOKEN_FILE|POOL_WEB_HOST|POOL_WEB_USERS)=' > "$$f"; \
+	cur=$$($(AWS_POOL) ssm get-parameter --name $(POOL_ENV_PARAMETER) --with-decryption \
+		--query Parameter.Value --output text 2>/dev/null || true); \
+	printf '%s\n' "$$cur" | grep '^POOL_WEB_' | while IFS= read -r line; do \
+		grep -q "^$${line%%=*}=" "$$f" || printf '%s\n' "$$line" >> "$$f"; \
+	done; \
 	grep -q '^PENTAIR_USERNAME=.' "$$f" && grep -q '^AQUATEMP_USERNAME=.' "$$f" || { echo ".envrc needs PENTAIR_USERNAME and AQUATEMP_USERNAME"; exit 1; }; \
 	$(AWS_POOL) ssm put-parameter --name $(POOL_ENV_PARAMETER) --type SecureString --overwrite \
 		--value "file://$$f" --query Version --output text >/dev/null && \
@@ -241,7 +258,7 @@ aws-web-cognito: ## AWS: Cognito group + app client for the web site; its settin
 
 # Every listening socket on er-pool: only ZeroTier, Caddy (80/443) and sshd on
 # ZeroTier may face the network; the security group admits only 80, 443, 9993.
-aws-ports: ## AWS: listening sockets on er-pool, and what the security group lets in
+aws-ports: ## AWS: listening sockets on er-pool (only 80/443 Caddy, 9993 ZeroTier, sshd on ZeroTier should face out), and what the security group lets in
 	@$(AWS_SSM) "ss -Hltnu | awk '{print \$$1, \$$5}' | sort -u"
 	@$(AWS_POOL) ec2 describe-security-groups --filters Name=group-name,Values=er-pool-sg \
 		--query 'SecurityGroups[].IpPermissions[].[IpProtocol,FromPort,ToPort]' --output text | sed 's/^/  sg allows: /'
@@ -264,8 +281,8 @@ web-test: ## Web site: gofmt, vet and tests (its own module, ./web)
 # er-pool, read-only by default: changes are not sent unless WEB_LIVE=1).
 web-run: ## Web site: run it locally on http://localhost:8099 as a dev user (HOST=<robot host>)
 	@d=$$(mktemp -d); cp $(ROBOT_CONFIG) "$$d/robot.json"; echo "robot.json copy in $$d"; \
-	cd web && GOWORK=off POOL_WEB_BASE_URL=http://localhost:8099 POOL_WEB_LISTEN=127.0.0.1:8099 POOL_WEB_DEV_USER=dev@localhost \
-		NATS_URL=$(TOOL_NATS) VM_URL=http://$(or $(HOST),localhost):8428 VMALERT_URL=none \
+	$(VIA) env -C web GOWORK=off POOL_WEB_BASE_URL=http://localhost:8099 POOL_WEB_LISTEN=127.0.0.1:8099 POOL_WEB_DEV_USER=dev@localhost \
+		NATS_URL=$(TOOL_NATS) VM_URL=$(TOOL_VM) VMALERT_URL=none \
 		POOL_WEB_READONLY=$(if $(WEB_LIVE),,1) POOL_WEB_ROBOT_DIR="$$d" POOL_WEB_ROBOT_BIN=none POOL_WEB_RESTART_CMD=true go run .
 
 clean: ## Remove build output

@@ -35,12 +35,14 @@ type Server struct {
 	now    func() time.Time
 	runCmd func(ctx context.Context, argv []string) ([]byte, error)
 
-	histMu   sync.Mutex
-	hist     []Point
-	histAt   time.Time
-	alertsMu sync.Mutex
-	alerts   []string
-	alertsAt time.Time
+	histMu     sync.Mutex
+	hist       []Point
+	histAt     time.Time
+	histBusy   bool
+	alertsMu   sync.Mutex
+	alerts     []string
+	alertsAt   time.Time
+	alertsBusy bool
 }
 
 func newServer(cfg *Config, auth *Auth, store *Store, robot Robot, log *slog.Logger) (*Server, error) {
@@ -66,7 +68,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") })
 	mux.HandleFunc("GET /login", s.auth.handleLogin)
 	mux.HandleFunc("GET /callback", s.auth.handleCallback)
-	mux.HandleFunc("GET /logout", s.auth.handleLogout)
+	mux.HandleFunc("POST /logout", s.logout)
 	mux.HandleFunc("GET /{$}", s.page("pool"))
 	mux.HandleFunc("GET /settings", s.page("settings"))
 	mux.HandleFunc("GET /api/status", s.api(s.handleStatus))
@@ -92,6 +94,19 @@ func headers(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+// logout needs the session's CSRF token (a form field), so another site
+// cannot log people out.
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if sess := s.auth.session(r); sess != nil {
+		tok := r.PostFormValue("csrf")
+		if !s.auth.validToken(sess, tok) {
+			http.Error(w, "the page is out of date: reload it", http.StatusForbidden)
+			return
+		}
+	}
+	s.auth.handleLogout(w, r)
 }
 
 // pageData is what the page templates get.
@@ -230,20 +245,50 @@ func (s *Server) handleSetting(r *http.Request, sess *session, body map[string]a
 	}
 	ctx := r.Context()
 	pend, changes, unlock, err := s.store.Prepare(ctx, values, sess.email, "set "+st.Key)
+	if errors.Is(err, errNoChange) && st.IsLive() {
+		// robot.json already says so; make sure the running robot does too
+		// (it may have been changed live and restarted since).
+		for _, lc := range st.Live {
+			if _, err := s.robot.Command(ctx, lc.subject, lc.payload(v)); err != nil {
+				return errReply(http.StatusBadGateway, "%s: %v", st.Label, err)
+			}
+		}
+		return map[string]any{"status": "ok", "message": st.Label + ": " + st.describe(jsonValue(v))}, http.StatusOK
+	}
 	if errors.Is(err, errNoChange) {
 		return map[string]any{"status": "ok", "message": st.Label + " is already " + st.describe(jsonValue(v))}, http.StatusOK
 	}
 	if err != nil {
 		return errReply(http.StatusBadRequest, "%v", err)
 	}
-	defer unlock()
-	for _, lc := range st.Live {
+	old := st.Default
+	if pend.old != nil {
+		if ov, ok := pend.old.lookup(st.Paths[0]); ok {
+			old = ov
+		}
+	}
+	for i, lc := range st.Live {
 		if _, err := s.robot.Command(ctx, lc.subject, lc.payload(v)); err != nil {
 			pend.abort()
+			unlock()
+			// The commands that went through are put back, so the robot is
+			// not left half-changed (thermostat off, sampler on).
+			var undo []string
+			for _, done := range st.Live[:i] {
+				if _, uerr := s.robot.Command(context.WithoutCancel(ctx), done.subject, done.payload(old)); uerr != nil {
+					undo = append(undo, fmt.Sprintf("%s (%v)", done.subject, uerr))
+				}
+			}
+			if len(undo) > 0 {
+				s.log.Error("live setting half applied", "setting", st.Key, "error", err, "undo_failed", strings.Join(undo, "; "))
+				return errReply(http.StatusBadGateway, "%s: %v; putting the earlier part back also failed (%s): the robot is half-changed, try again",
+					st.Label, err, strings.Join(undo, "; "))
+			}
 			return errReply(http.StatusBadGateway, "%s: %v", st.Label, err)
 		}
 	}
 	version, err := pend.commit()
+	unlock()
 	if err != nil {
 		return errReply(http.StatusInternalServerError, "%v", err)
 	}
@@ -256,7 +301,7 @@ func (s *Server) handleSetting(r *http.Request, sess *session, body map[string]a
 			out["error"] = "saved, but restarting the robot failed: " + err.Error()
 			return out, http.StatusInternalServerError
 		}
-		out["message"] = out["message"].(string) + " (robot restarting)"
+		out["message"] = out["message"].(string) + " (robot restarting: back in a minute)"
 	}
 	return out, http.StatusOK
 }
@@ -274,7 +319,9 @@ func (s *Server) restartRobot(ctx context.Context) error {
 	if len(argv) == 0 {
 		return errors.New("no restart command")
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	// The default command does not wait for the restart (systemctl --no-block):
+	// stopping the robot can take minutes while a sample cleans up.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	out, err := s.runCmd(ctx, argv)
 	if err != nil {
@@ -377,7 +424,7 @@ func (s *Server) handleVersions(r *http.Request, _ *session) (any, int) {
 func (s *Server) handleRestore(r *http.Request, sess *session, body map[string]any) (any, int) {
 	name, _ := body["version"].(string)
 	if body["confirm"] != true {
-		return map[string]any{"status": "confirm", "message": "Put the settings of " + name + " back? " + restartNote}, http.StatusConflict
+		return map[string]any{"status": "confirm", "message": "Put the settings of " + name + " back? Robot on/off stays as it is. " + restartNote}, http.StatusConflict
 	}
 	pend, changes, skipped, unlock, err := s.store.PrepareRestore(r.Context(), name, sess.email)
 	if errors.Is(err, errNoChange) {
@@ -420,39 +467,67 @@ func (s *Server) handleStatus(r *http.Request, sess *session) (any, int) {
 	return st, http.StatusOK
 }
 
-func (s *Server) history(ctx context.Context) []Point {
+// history and firing answer from a cache and refresh it in the background,
+// one refresh at a time, so a slow VictoriaMetrics or vmalert never holds up
+// the status (the first answer after start may be empty).
+func (s *Server) history(_ context.Context) []Point {
 	s.histMu.Lock()
 	defer s.histMu.Unlock()
-	if s.now().Sub(s.histAt) < 5*time.Minute && s.hist != nil {
-		return s.hist
+	if !s.histBusy && (s.hist == nil || s.now().Sub(s.histAt) >= 5*time.Minute) {
+		s.histBusy = true
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			h, err := s.robot.History(ctx)
+			if err != nil {
+				s.log.Warn("pool history", "error", err)
+			}
+			s.histMu.Lock()
+			defer s.histMu.Unlock()
+			s.histBusy = false
+			if err == nil {
+				if h == nil {
+					h = []Point{}
+				}
+				s.hist = h
+			}
+			s.histAt = s.now()
+		}()
 	}
-	h, err := s.robot.History(ctx)
-	if err != nil {
-		s.log.Warn("pool history", "error", err)
-		return s.hist
+	if s.hist == nil {
+		return []Point{}
 	}
-	if h == nil {
-		h = []Point{}
-	}
-	s.hist, s.histAt = h, s.now()
-	return h
+	return s.hist
 }
 
-func (s *Server) firing(ctx context.Context) []string {
+func (s *Server) firing(_ context.Context) []string {
 	s.alertsMu.Lock()
 	defer s.alertsMu.Unlock()
-	if s.now().Sub(s.alertsAt) < 30*time.Second {
-		return s.alerts
+	if !s.alertsBusy && s.now().Sub(s.alertsAt) >= 30*time.Second {
+		s.alertsBusy = true
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			a, err := s.robot.Alerts(ctx)
+			if err != nil {
+				s.log.Warn("alerts", "error", err)
+			}
+			s.alertsMu.Lock()
+			defer s.alertsMu.Unlock()
+			s.alertsBusy = false
+			if err == nil {
+				if a == nil {
+					a = []string{}
+				}
+				s.alerts = a
+			}
+			s.alertsAt = s.now()
+		}()
 	}
-	a, err := s.robot.Alerts(ctx)
-	if err != nil {
-		s.log.Warn("alerts", "error", err)
+	if s.alerts == nil {
+		return []string{}
 	}
-	if a == nil {
-		a = []string{}
-	}
-	s.alerts, s.alertsAt = a, s.now()
-	return a
+	return s.alerts
 }
 
 func num(v any) (float64, bool) {

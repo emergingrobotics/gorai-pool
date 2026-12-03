@@ -146,8 +146,10 @@ type Thermostat struct {
 	hpTargetC      *float64 // heat pump target as last reported
 	hpttSetting    bool
 	hpttLastTry    time.Time
-	enabled        bool  // robot control on (see enabled.go)
-	hpPower        *bool // heat pump power as last reported
+	enabled        bool      // robot control on (see enabled.go)
+	hpPower        *bool     // heat pump power as last reported
+	hpPowerAt      time.Time // ts of that reading
+	samplerEndedAt time.Time // when the last sample ended (see holdLocked)
 	hpOnline       bool
 	hpWasOn        *bool // heat pump power before the robot was disabled (nil = nothing to restore)
 	hpPowerSetting bool
@@ -337,7 +339,7 @@ func (t *Thermostat) onHeat(m map[string]any) {
 	if !ts.IsZero() && now.Sub(ts) <= t.cfg.maxReadingAge {
 		t.checkHPTTLocked(m, now)
 		if p, ok := m["power"].(bool); ok {
-			t.hpPower = &p
+			t.hpPower, t.hpPowerAt = &p, ts
 			online, known := m["online"].(bool)
 			t.hpOnline = !known || online
 			t.holdLocked(now)
@@ -602,6 +604,7 @@ func (t *Thermostat) onSampler(m map[string]any) {
 		t.samplerSince = t.now()
 	case "sample_done", "sample_incomplete", "sample_recovered":
 		t.samplerSince = time.Time{}
+		t.samplerEndedAt = tsOr(m, t.now())
 	}
 }
 

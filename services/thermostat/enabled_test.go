@@ -92,9 +92,15 @@ func TestDisableStopsOwnRunAndHoldsHeatPumpOff(t *testing.T) {
 		t.Fatalf("state = %v", st)
 	}
 
-	// Enabled: the heat pump goes back on (it was on before), and stays alone after.
+	// Enabled: the heat pump goes back on (it was on before), but not sooner
+	// than holdRetry after the last power command; then it is left alone.
 	h.req(`{"command":"set_enabled","enabled":true}`)
 	h.settle()
+	if got := h.hp.setPowers(); len(got) != 2 {
+		t.Fatalf("set_power = %v, want no command within %v of the last", got, holdRetry)
+	}
+	h.at(12 * time.Minute)
+	h.hpPowerReading(12*time.Minute, false)
 	if got := h.hp.setPowers(); len(got) != 3 || got[2] != true {
 		t.Fatalf("set_power = %v, want back on", got)
 	}
@@ -143,7 +149,12 @@ func TestRestoreWaitsForSample(t *testing.T) {
 		t.Fatalf("set_power = %v, want no restore during a sample", got)
 	}
 	h.send("gorai.pool.sampler.event", -10*time.Second, map[string]any{"kind": "sample_done"})
-	h.hpPowerReading(-5*time.Second, false)
+	h.at(6 * time.Minute)
+	h.hpPowerReading(-20*time.Second, false) // taken before the sample ended: says nothing
+	if got := h.hp.setPowers(); len(got) != 1 {
+		t.Fatalf("set_power = %v, want nothing on a reading from before the sample ended", got)
+	}
+	h.hpPowerReading(5*time.Minute, false)
 	if got := h.hp.setPowers(); len(got) != 2 || got[1] != true {
 		t.Fatalf("set_power = %v, want restore after the sample", got)
 	}
@@ -162,5 +173,74 @@ func TestEnabledConfig(t *testing.T) {
 	}
 	if _, err := parseConfig(map[string]any{"ptt_f": 88.0, "enabled": "maybe"}); err == nil {
 		t.Error("enabled maybe: want error")
+	}
+}
+
+// Turned off while a sample has the heat pump off: what it "was" is only
+// recorded from a reading after the sample, so enabling turns it back on.
+func TestDisableDuringSampleRecordsPowerAfterIt(t *testing.T) {
+	h := newHarness(t, nil)
+	h.at(0)
+	h.hpPowerReading(-10*time.Minute, true)
+	h.send("gorai.pool.sampler.event", -2*time.Minute, map[string]any{"kind": "sample_started"})
+	h.hpPowerReading(-time.Minute, false) // the sample switched it off
+	h.req(`{"command":"set_enabled","enabled":false}`)
+	h.settle()
+	if got := h.hp.setPowers(); len(got) != 0 {
+		t.Fatalf("set_power = %v, want nothing during the sample", got)
+	}
+	h.send("gorai.pool.sampler.event", 4*time.Minute, map[string]any{"kind": "sample_done"})
+	h.at(5 * time.Minute)
+	h.hpPowerReading(5*time.Minute, true) // the sample switched it back on
+	if got := h.hp.setPowers(); len(got) != 1 || got[0] != false {
+		t.Fatalf("set_power = %v, want held off after the sample", got)
+	}
+	h.hpPowerReading(5*time.Minute+30*time.Second, false)
+	h.req(`{"command":"set_enabled","enabled":true}`)
+	h.at(11 * time.Minute)
+	h.hpPowerReading(11*time.Minute, false)
+	if got := h.hp.setPowers(); len(got) != 2 || got[1] != true {
+		t.Fatalf("set_power = %v, want it back on: it was on before the robot was turned off", got)
+	}
+}
+
+// Flipping on/off quickly never sends power commands closer than holdRetry.
+func TestToggleDoesNotCycleTheHeatPump(t *testing.T) {
+	h := newHarness(t, nil)
+	h.at(0)
+	h.hpPowerReading(-time.Minute, true)
+	for i := 0; i < 3; i++ {
+		h.req(`{"command":"set_enabled","enabled":false}`)
+		h.req(`{"command":"set_enabled","enabled":true}`)
+	}
+	h.req(`{"command":"set_enabled","enabled":false}`)
+	h.settle()
+	h.hpPowerReading(-30*time.Second, true)
+	if got := h.hp.setPowers(); len(got) != 1 {
+		t.Fatalf("set_power = %v, want one command in %v", got, holdRetry)
+	}
+}
+
+// The power command lands after on/off flipped back: the robot does not
+// record a hold it no longer wants, and corrects the power once allowed.
+func TestPowerCommandFinishingAfterAFlip(t *testing.T) {
+	h := newHarness(t, nil)
+	h.at(0)
+	h.hpPowerReading(-time.Minute, true)
+	h.hp.gate = make(chan struct{})
+	h.req(`{"command":"set_enabled","enabled":false}`) // set_power(false) now waits on the gate
+	h.req(`{"command":"set_enabled","enabled":true}`)
+	close(h.hp.gate)
+	h.settle()
+	evs := kinds(h.events.Wait(t, 2))
+	for _, k := range evs {
+		if k == "heat_pump_held_off" {
+			t.Fatalf("events = %v: a hold the robot no longer wants was reported", evs)
+		}
+	}
+	h.at(6 * time.Minute)
+	h.hpPowerReading(6*time.Minute, false)
+	if got := h.hp.setPowers(); len(got) != 2 || got[1] != true {
+		t.Fatalf("set_power = %v, want it back on once allowed", got)
 	}
 }

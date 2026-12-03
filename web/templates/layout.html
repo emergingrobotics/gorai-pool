@@ -16,7 +16,7 @@
   <nav>
     <a href="/" {{if eq .Page "pool"}}aria-current="page"{{end}}>Pool</a>
     <a href="/settings" {{if eq .Page "settings"}}aria-current="page"{{end}}>Settings</a>
-    <a href="/logout" class="muted" title="{{.User}}">Log out</a>
+    <form method="post" action="/logout" class="logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit" class="link muted" title="{{.User}}">Log out</button></form>
   </nav>
   {{end}}
 </header>

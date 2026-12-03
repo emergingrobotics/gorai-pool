@@ -24,13 +24,23 @@ the thermostat and the sampler). For a change, the site:
 
 1. checks the value (the form's limits), writes the new `robot.json` next to the old one and
    checks it with the robot's own binary (`gorai-pool validate` and `check-config`);
-2. live setting: sends the command; if the robot refuses, nothing is written;
-   restart setting: asks first, then restarts `gorai-pool` (a polkit rule lets the site's
-   user restart that one unit and nothing else);
+2. live setting: sends the command; if the robot refuses, nothing is written, and a part
+   that already went through is put back (robot off reaches the thermostat and the
+   sampler: both or neither); restart setting: asks first, then starts a restart of
+   `gorai-pool` without waiting for it (`systemctl --no-block`; stopping can take minutes
+   while a sample cleans up); a polkit rule lets the site's user restart that one unit and
+   nothing else;
 3. keeps the replaced `robot.json` in `versions/` and records the change in
-   `web-settings.json` (what people changed, relative to the release);
+   `web-settings.json` (what people changed, relative to the release). The new
+   `robot.json` is always built as the release's file plus `web-settings.json`, never by
+   editing the one in use, so nothing outside the managed settings is carried forward.
+   The version, `web-settings.json` and `robot.json` change together or not at all, under
+   a lock (`conf/.lock`, flock) that a deploy's `pool-web render` also takes;
 4. publishes `gorai.pool.web.event` (`setting_changed`, `swim_today`, `preheat_today`,
    `sample_now`, `settings_restored`) with the user's email.
+
+Restoring a version puts back its managed settings except **robot on/off**, which stays as
+it is (History does not list it either).
 
 Today-only changes (`set_swim_today`, `preheat_today`) go straight to the thermostat, which
 keeps them in KV until midnight; they are not versions of `robot.json`.
@@ -86,20 +96,26 @@ Cognito user pool first.
   the ID token check (signature, audience, nonce, `cognito:groups` contains the group) happen
   on the server. Sessions are in memory (a restart logs everyone out); the browser gets an
   `HttpOnly`, `Secure`, `SameSite=Lax` cookie only.
-- Every change needs the session's CSRF token (and a matching `Origin`); `/login` and
-  `/callback` are rate-limited per client. Strict CSP: no inline script or style.
+- Every change needs the session's CSRF token (and a matching `Origin`), logging out
+  included (a POST); `/login` and `/callback` are rate-limited per client. Strict CSP: no
+  inline script or style.
 - The site runs as `gorai-web` (`NoNewPrivileges`, `ProtectSystem=strict`, writes only
   `conf/`), may restart only `gorai-pool.service` (polkit), and talks to NATS,
   VictoriaMetrics and vmalert on localhost. Caddy is the only thing the internet reaches
   (security group: TCP 80/443; UDP 9993 for ZeroTier).
+- What remains: whoever takes over the pool-web process can write `robot.json`, and the
+  robot fills that file's `${VAR}`s with its Pentair and Aqua Temp logins, so a crafted
+  config could send them elsewhere. The site itself only ever writes the managed setting
+  paths; keep it that way, and keep pool-web's dependencies current.
 
 ## Local preview
 
 ```bash
-make web-run HOST=172.23.23.249     # http://localhost:8099, er-pool's live data, read-only
+make web-run HOST=172.23.23.249           # http://localhost:8099, er-pool's live data (ssh tunnel), read-only
 make web-run HOST=... WEB_LIVE=1    # sends changes to that robot: careful
 make web-test                       # gofmt, vet, tests (part of make check)
 ```
 
 The preview logs in as a dev user without Cognito (refused unless the base URL is
-`http://localhost`), edits a temporary copy of `robot.json`, and restarts nothing.
+`http://localhost` and it listens on 127.0.0.1), edits a temporary copy of `robot.json`,
+and restarts nothing.

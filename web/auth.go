@@ -266,16 +266,20 @@ func (a *Auth) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	a.setCookie(w, sessionCookie, "", -time.Second)
 	if a.logout == "" {
-		http.Redirect(w, r, "/", http.StatusFound)
+		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
 	q := url.Values{"client_id": {a.cfg.ClientID}, "logout_uri": {a.cfg.BaseURL + "/"}}
-	http.Redirect(w, r, a.logout+"?"+q.Encode(), http.StatusFound)
+	http.Redirect(w, r, a.logout+"?"+q.Encode(), http.StatusSeeOther)
+}
+
+func (a *Auth) validToken(s *session, tok string) bool {
+	return tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(s.csrf)) == 1
 }
 
 // checkCSRF: a change must carry the session's token, and come from our origin.
 func (a *Auth) checkCSRF(r *http.Request, s *session) bool {
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(s.csrf)) != 1 {
+	if !a.validToken(s, r.Header.Get("X-CSRF-Token")) {
 		return false
 	}
 	if o := r.Header.Get("Origin"); o != "" && o != a.cfg.BaseURL {

@@ -48,6 +48,12 @@ type Setting struct {
 	// MinDur/MaxDur bound durations (0 = no bound).
 	MinDur, MaxDur time.Duration
 	Live           []liveCommand // nil: applying it restarts the robot
+	// Default is the value the robot uses when robot.json has none (a live
+	// setting's rollback sends it).
+	Default any
+	// NoRestore: restoring an old version leaves it as it is (robot on/off:
+	// undoing a temperature change must not switch the robot back on).
+	NoRestore bool
 }
 
 // IsLive reports whether the robot takes the setting without a restart.
@@ -77,18 +83,19 @@ var catalog = []*Setting{
 	// Page 1.
 	{Key: "enabled", Label: "Robot", Help: "Off = hands-off: the robot keeps recording but runs no pump program, takes no samples and holds the heat pump off.",
 		Group: "Pool", Page: "pool", Type: tBool, Paths: []path{p("thermostat.enabled"), p("sampler.enabled")},
-		Live: []liveCommand{cmd(thermostatCmd, "set_enabled", "enabled"), cmd(samplerCmd, "set_enabled", "enabled")}},
+		Live:    []liveCommand{cmd(thermostatCmd, "set_enabled", "enabled"), cmd(samplerCmd, "set_enabled", "enabled")},
+		Default: true, NoRestore: true},
 	{Key: "ptt_f", Label: "Swimming temperature", Help: "The pool is heated to this and no further.",
 		Group: "Pool", Page: "pool", Type: tTempF, Unit: "°F", Paths: []path{p("thermostat.ptt_f")}, Min: 60, Max: 104, Step: 0.5,
 		Live: []liveCommand{cmd(thermostatCmd, "set_ptt", "f")}},
 	{Key: "swim_windows", Label: "Swimming windows, every day", Help: "When people swim. The pool is heated for these, and pre-heated before them.",
 		Group: "Pool", Page: "pool", Type: tWindows, Paths: []path{p("thermostat.swim_windows")},
-		Live: []liveCommand{cmd(thermostatCmd, "set_swim_windows", "windows")}},
+		Live: []liveCommand{cmd(thermostatCmd, "set_swim_windows", "windows")}, Default: []string{}},
 
 	// Page 2: thermostat.
 	{Key: "hptt_c", Label: "Heat pump target", Help: "The heat pump's own target, kept well above the swimming temperature so it heats at full speed. The robot stops the pump at the swimming temperature.",
 		Group: "Heating", Page: "settings", Type: tTempC, Unit: "°F", Paths: []path{p("thermostat.hptt_c")}, Min: 10, Max: 40, Step: 0.5,
-		Live: []liveCommand{cmd(thermostatCmd, "set_hptt", "c")}},
+		Live: []liveCommand{cmd(thermostatCmd, "set_hptt", "c")}, Default: 0.0},
 	{Key: "restart_margin_f", Label: "Re-heat when this far below", Help: "In a swimming window, heating starts again once the pool is this far below the swimming temperature.",
 		Group: "Heating", Page: "settings", Type: tNumber, Unit: "°F", Paths: []path{p("thermostat.restart_margin_f")}, Min: 0, Max: 10, Step: 0.5},
 	{Key: "heat_program", Label: "Heating pump program", Help: "The Pentair program the robot runs to heat (a manual program: it runs until stopped).",

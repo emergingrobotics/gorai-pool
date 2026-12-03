@@ -18,7 +18,7 @@ import (
 
 const (
 	holdKey       = "hold_hp_was_on" // "1"/"0": heat pump power before the robot was disabled
-	holdRetry     = 5 * time.Minute  // between set_power attempts
+	holdRetry     = 5 * time.Minute  // at least this between two set_power commands (the compressor's sake)
 	holdResave    = 12 * time.Hour   // the bucket's TTL is 72h: re-put while disabled
 	reasonDisable = "robot_disabled"
 )
@@ -26,8 +26,16 @@ const (
 // holdLocked moves the heat pump's power toward what on/off wants: off while
 // disabled (remembering what it was), back to what it was once enabled. It
 // runs on heat pump readings and when on/off changes. Caller holds mu.
+//
+// A sample switches the heat pump off for a few minutes and back on: while one
+// runs, and until a heat pump reading taken after it ended, the reported power
+// says nothing about what the heat pump "was", so nothing is recorded or sent.
+// Power commands are at least holdRetry apart, however often on/off flips.
 func (t *Thermostat) holdLocked(now time.Time) {
 	if t.heatPump == nil || t.hpPower == nil || t.hpPowerSetting || !t.hpOnline {
+		return
+	}
+	if t.samplerBusy(now) || t.hpPowerAt.Before(t.samplerEndedAt) {
 		return
 	}
 	on := *t.hpPower
@@ -44,9 +52,7 @@ func (t *Thermostat) holdLocked(now time.Time) {
 			}
 			return
 		}
-		// A sample switches the heat pump off for a few minutes and back on
-		// after: don't fight it.
-		if t.samplerBusy(now) || now.Sub(t.hpPowerLastTry) < holdRetry {
+		if now.Sub(t.hpPowerLastTry) < holdRetry {
 			return
 		}
 		t.setPowerLocked(now, true)
@@ -86,16 +92,20 @@ func (t *Thermostat) setPower(on bool) {
 		return
 	}
 	v := on
-	t.hpPower = &v
-	if on {
+	t.hpPower, t.hpPowerAt = &v, t.now()
+	// On/off may have flipped while the command was on its way: only what
+	// still matches is recorded, and holdLocked takes it from here.
+	switch {
+	case on && t.enabled:
 		t.hpWasOn = nil
 		t.holdSave = true
 		t.event("heat_pump_restored", map[string]any{"power": true})
 		t.logger.Info("heat pump turned back on: robot enabled")
-	} else {
+	case !on && !t.enabled:
 		t.event("heat_pump_held_off", map[string]any{"was_on": t.hpWasOn != nil && *t.hpWasOn})
 		t.logger.Info("heat pump turned off: robot disabled")
 	}
+	t.holdLocked(t.now())
 }
 
 // setEnabled turns the robot's control on or off (until restart; set enabled in
@@ -112,7 +122,6 @@ func (t *Thermostat) setEnabled(set *bool) map[string]any {
 		t.event("enabled_changed", map[string]any{"from": old, "to": t.enabled})
 		t.logger.Info("robot control", "enabled", t.enabled)
 	}
-	t.hpPowerLastTry = time.Time{}
 	t.holdLocked(now)
 	t.evaluateLocked()
 	t.mu.Unlock()

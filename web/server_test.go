@@ -20,6 +20,7 @@ type fakeRobot struct {
 	mu       sync.Mutex
 	cmds     []string
 	failOn   string // command name that fails
+	failSubj string // ... only on this subject ("" = any)
 	events   []string
 	latest   map[string]Reading
 	restarts int
@@ -30,7 +31,7 @@ func (f *fakeRobot) Command(_ context.Context, subject string, payload map[strin
 	defer f.mu.Unlock()
 	b, _ := json.Marshal(payload)
 	f.cmds = append(f.cmds, subject+" "+string(b))
-	if payload["command"] == f.failOn {
+	if payload["command"] == f.failOn && (f.failSubj == "" || f.failSubj == subject) {
 		return nil, errors.New("robot says no")
 	}
 	reply := map[string]any{"status": "ok"}
@@ -328,6 +329,8 @@ func TestConfigRefusesDevModeOnARealSite(t *testing.T) {
 		{Listen: "127.0.0.1:8090", BaseURL: "http://pool.example.com", DevUser: "x"},
 		{Listen: "127.0.0.1:8090", BaseURL: "http://pool.example.com", Issuer: "i", ClientID: "c", ClientSecret: "s"},
 		{Listen: "127.0.0.1:8090", BaseURL: "https://pool.example.com"},
+		{Listen: "0.0.0.0:8099", BaseURL: "http://localhost:8099", DevUser: "x"},
+		{Listen: ":8099", BaseURL: "http://localhost:8099", DevUser: "x"},
 	} {
 		if err := c.check(); err == nil {
 			t.Errorf("%+v: want an error", c)
@@ -348,5 +351,48 @@ func TestLimiter(t *testing.T) {
 	}
 	if l.allow("ip") || !l.allow("other") {
 		t.Fatal("limiter")
+	}
+}
+
+// The sampler refuses robot off: the thermostat, already off, is put back on.
+func TestHalfAppliedOnOffIsUndone(t *testing.T) {
+	s := newSite(t)
+	s.login()
+	s.robot.failOn, s.robot.failSubj = "set_enabled", samplerCmd
+	if code, _ := s.post("/api/setting", map[string]any{"key": "enabled", "value": false}); code != http.StatusBadGateway {
+		t.Fatalf("code = %d", code)
+	}
+	got := s.robot.commands()
+	want := []string{
+		thermostatCmd + ` {"command":"set_enabled","enabled":false}`,
+		samplerCmd + ` {"command":"set_enabled","enabled":false}`,
+		thermostatCmd + ` {"command":"set_enabled","enabled":true}`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("commands:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	cur, _ := s.store.Current()
+	if v, _ := cur.lookup(p("thermostat.enabled")); v != true {
+		t.Fatalf("robot.json enabled = %v", v)
+	}
+}
+
+func TestLogoutNeedsToken(t *testing.T) {
+	s := newSite(t)
+	s.login()
+	s.c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	res, _ := s.c.PostForm(s.srv.URL+"/logout", map[string][]string{"csrf": {"wrong"}})
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("logout with a bad token = %d", res.StatusCode)
+	}
+	if code, _ := s.get("/api/status"); code != 200 {
+		t.Fatal("logged out by a forged request")
+	}
+	res, _ = s.c.PostForm(s.srv.URL+"/logout", map[string][]string{"csrf": {s.csrf}})
+	if res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("logout = %d", res.StatusCode)
+	}
+	if code, _ := s.get("/api/status"); code != http.StatusUnauthorized {
+		t.Fatal("still logged in after logout")
 	}
 }

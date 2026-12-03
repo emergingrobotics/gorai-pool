@@ -26,6 +26,9 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
 - `metrics.go` — the robot's own `/metrics` (Go runtime/process) on `METRICS_LISTEN`.
 - `internal/tick/` — wall-clock-aligned ticking shared by clock and weather.
 - `internal/natstest/` — in-process NATS server and collectors for tests.
+- `internal/cfgval/` — shared RDL value parsing (`Bool`); use it rather than a service's own copy.
+- `scripts/via-tunnel.sh` — the pool host's NATS and VictoriaMetrics listen on its localhost only;
+  `make watch|sample-now|swim-today|web-run|tunnel HOST=...` reach them through an ssh tunnel.
 - `services/sampler/` — `sampler/pool`: hourly sample. Controls real equipment (pump program, heat
   pump power); cleanup must always run. See the README section before changing it.
 - `services/thermostat/` — `thermostat/pool`: stops the pump at the pool target (PTT) once the

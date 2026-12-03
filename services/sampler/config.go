@@ -3,8 +3,9 @@ package sampler
 import (
 	"fmt"
 	"regexp"
-	"strconv"
 	"time"
+
+	"github.com/emergingrobotics/gorai-pool/internal/cfgval"
 )
 
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -95,18 +96,8 @@ func parseConfig(conf map[string]any) (*config, error) {
 	str("heat_pump_subject", &c.heatPumpSubject)
 
 	for key, dst := range map[string]*bool{"sample_on_start": &c.sampleOnStart, "enabled": &c.enabled} {
-		switch v := conf[key].(type) {
-		case nil:
-		case bool:
-			*dst = v
-		case string: // RDL ${VAR} substitutions arrive as strings
-			b, err := strconv.ParseBool(v)
-			if err != nil {
-				return nil, fmt.Errorf("%s must be true or false", key)
-			}
-			*dst = b
-		default:
-			return nil, fmt.Errorf("%s must be true or false", key)
+		if err := cfgval.Bool(conf[key], dst); err != nil {
+			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 	}
 	if v, ok := conf["at_minute"]; ok {

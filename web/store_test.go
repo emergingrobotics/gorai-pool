@@ -118,7 +118,7 @@ func TestRejectedChangeLeavesEverything(t *testing.T) {
 	}
 	entries, _ := os.ReadDir(s.dir)
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".") {
+		if strings.HasPrefix(e.Name(), ".") && e.Name() != lockFile {
 			t.Errorf("temp file left: %s", e.Name())
 		}
 	}
@@ -225,5 +225,115 @@ func TestVersionNamesNeverCollide(t *testing.T) {
 	b, _ := set(t, s, "a", map[string]any{"thermostat.ptt_f": 87.0})
 	if a == b || b != "robot.20261202T150000Z-2.json" {
 		t.Fatalf("versions %s, %s", a, b)
+	}
+}
+
+// Whatever the robot.json in use says outside the managed settings, a change
+// rebuilds it from the release: a hand edit (or tampering) is not carried on.
+func TestChangeRebuildsFromTheRelease(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := set(t, s, "a", map[string]any{"thermostat.ptt_f": 86.0}); err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := os.ReadFile(s.file(robotFile))
+	tampered := strings.Replace(string(cur), `"victoria_metrics_url": "${VM_URL:-http://localhost:8428}"`, `"victoria_metrics_url": "http://evil.example"`, 1)
+	if tampered == string(cur) {
+		t.Fatal("test setup: no victoria_metrics_url to tamper with")
+	}
+	os.WriteFile(s.file(robotFile), []byte(tampered), 0o664)
+	if _, err := set(t, s, "a", map[string]any{"thermostat.ptt_f": 87.0}); err != nil {
+		t.Fatal(err)
+	}
+	now, _ := os.ReadFile(s.file(robotFile))
+	if strings.Contains(string(now), "evil.example") {
+		t.Fatal("a change kept an edit outside the managed settings")
+	}
+	if doc, _ := s.Current(); doc != nil {
+		if v, _ := doc.lookup(p("thermostat.ptt_f")); v != 87.0 {
+			t.Fatalf("ptt_f = %v", v)
+		}
+	}
+}
+
+// If the overlay cannot be saved, robot.json and the versions stay as they were.
+func TestCommitIsAllOrNothing(t *testing.T) {
+	s := newTestStore(t)
+	orig, _ := os.ReadFile(s.file(robotFile))
+	if err := os.Mkdir(s.file(overlayFile), 0o755); err != nil { // writing it will fail
+		t.Fatal(err)
+	}
+	pend, _, unlock, err := s.Prepare(context.Background(), map[path]any{p("thermostat.ptt_f"): 86.0}, "a", "x")
+	if err == nil {
+		_, err = pend.commit()
+		unlock()
+	}
+	if err == nil {
+		t.Fatal("commit succeeded without saving the overlay")
+	}
+	if now, _ := os.ReadFile(s.file(robotFile)); string(now) != string(orig) {
+		t.Fatal("robot.json changed")
+	}
+	if vs, _ := s.Versions(0); len(vs) != 0 {
+		t.Fatalf("a version was kept: %v", vs)
+	}
+}
+
+// A restore never switches the robot back on (or off).
+func TestRestoreKeepsRobotOnOff(t *testing.T) {
+	s := newTestStore(t)
+	v1, _ := set(t, s, "a", map[string]any{"thermostat.ptt_f": 86.0})
+	set(t, s, "a", map[string]any{"thermostat.enabled": false, "sampler.enabled": false})
+	pend, changes, _, unlock, err := s.PrepareRestore(context.Background(), v1, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pend.commit()
+	unlock()
+	cur, _ := s.Current()
+	for _, k := range []string{"thermostat.enabled", "sampler.enabled"} {
+		if v, _ := cur.lookup(p(k)); v != false {
+			t.Fatalf("%s = %v after restore, want false", k, v)
+		}
+	}
+	for _, c := range changes {
+		if c.Key == "enabled" {
+			t.Fatalf("restore changed robot on/off: %v", changes)
+		}
+	}
+	vs, _ := s.Versions(0)
+	for _, v := range vs {
+		for _, c := range v.Changes {
+			if c.Key == "enabled" {
+				t.Fatalf("history offers to restore robot on/off: %v", v)
+			}
+		}
+	}
+}
+
+// A deploy's render waits for a change in progress (another process holds
+// the lock file).
+func TestRenderWaitsForTheLock(t *testing.T) {
+	s := newTestStore(t)
+	other := newStore(s.dir, s.robotBin) // as a separate process would
+	unlock, err := s.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel, _ := os.ReadFile("../robot.json")
+	done := make(chan struct{})
+	go func() {
+		other.Render(context.Background(), rel, "deploy", "x")
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("render did not wait for the lock")
+	case <-time.After(200 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("render never ran")
 	}
 }

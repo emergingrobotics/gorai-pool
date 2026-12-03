@@ -50,7 +50,7 @@ make sample-now HOST=nano1   # run a pool sample now and watch it
    - `HP` a heat pump line every 2 minutes
    - `--` a separator at the top of every hour, then `SM sample OK ...` within ~2 minutes
    - `!!` anything that needs attention (below)
-3. **Check later:** vmui at <http://nano1:8428/vmui> graphs everything
+3. **Check later:** vmui (`make tunnel HOST=nano1`, then <http://localhost:18428/vmui>) graphs everything
    (`sample_pool_temp_c` is the hourly pool temperature).
 4. **Stop:** `ssh nano1 sudo systemctl stop gorai-pool` (no password needed). Stopping
    mid-sample is safe: the robot gets 3 minutes to stop `Gorai` and turn the heat pump
@@ -92,7 +92,8 @@ make aws-stop      # stop + disable it (stays off across reboots and later insta
 make aws-status    # robot, NATS, VictoriaMetrics, monitoring, ZeroTier, dev bootstrap; the release
 make aws-alerts    # what is firing (Watchdog always is) and the silences
 make aws-test-alert  # a test warning through Alertmanager: proves delivery to your phone
-make watch HOST=er-pool   # over ZeroTier (NATS 4222 is never public)
+make watch HOST=172.23.23.249   # over an ssh tunnel (ZeroTier): NATS listens on er-pool's localhost only
+make tunnel HOST=172.23.23.249  # NATS on localhost:14222, vmui on http://localhost:18428/vmui until Ctrl-C
 ```
 
 At first boot er-pool installs NATS, VictoriaMetrics and, if a release and the logins
@@ -116,7 +117,7 @@ deploy **merges** the release's `robot.json` with the settings people changed on
 ```bash
 make aws-web-cognito      # once: Cognito group + app client, site settings into SSM
 make aws-ports            # what listens on er-pool, what the security group lets in
-make web-run HOST=172.23.23.249   # local read-only preview against er-pool's data
+make web-run HOST=172.23.23.249   # local read-only preview against er-pool's data (ssh tunnel)
 ```
 
 ## Local testing (Docker)
@@ -154,7 +155,10 @@ make run                  # reads .envrc; connects to NATS_URL; dashboard on :10
 
 ## Looking at the data
 
-Open **vmui** at <http://nano1:8428/vmui> (or <http://localhost:8428/vmui> locally) and try:
+Open **vmui**: `make tunnel HOST=<pool host>` and <http://localhost:18428/vmui> (NATS and
+VictoriaMetrics listen on the pool host's localhost only; set `NATS_LISTEN`/`VM_LISTEN=0.0.0.0`
+in `INSTALL_ENV` to open them to the network, and anyone who can reach NATS can run the pump),
+or <http://localhost:8428/vmui> for the local Docker stack. Try:
 
 ```promql
 pool_pump_power_w                         # pump power, W

@@ -31,10 +31,12 @@
 #   ALERTMANAGER_VERSION  0.28.1
 #   DATA_DIR           /var/lib/gorai-pool   (nats/, vm/ and pentair/ go under it;
 #                                             put it on NVMe/eMMC, not an SD card)
-#   NATS_LISTEN        0.0.0.0               (client address; 127.0.0.1 = this host only)
+#   NATS_LISTEN        127.0.0.1             (client address; 0.0.0.0 = reachable from the
+#                                             network: anyone who can reach it can run the pump)
 #   NATS_PORT          4222
 #   NATS_MONITOR_PORT  8222                  (always bound to 127.0.0.1)
-#   VM_LISTEN          0.0.0.0               (vmui and the import API)
+#   VM_LISTEN          127.0.0.1             (vmui and the import/delete APIs; tools reach both
+#                                             over ssh: make watch HOST=..., scripts/via-tunnel.sh)
 #   VM_PORT            8428
 #   VM_RETENTION       2y
 #   NODE_EXPORTER_PORT 9100, VMALERT_PORT 8880, ALERTMANAGER_PORT 9093,
@@ -86,10 +88,10 @@ set -euo pipefail
 NATS_VERSION=${NATS_VERSION:-2.12.15}
 VM_VERSION=${VM_VERSION:-1.110.0}
 DATA_DIR=${DATA_DIR:-/var/lib/gorai-pool}
-NATS_LISTEN=${NATS_LISTEN:-0.0.0.0}
+NATS_LISTEN=${NATS_LISTEN:-127.0.0.1}
 NATS_PORT=${NATS_PORT:-4222}
 NATS_MONITOR_PORT=${NATS_MONITOR_PORT:-8222}
-VM_LISTEN=${VM_LISTEN:-0.0.0.0}
+VM_LISTEN=${VM_LISTEN:-127.0.0.1}
 VM_PORT=${VM_PORT:-8428}
 VM_RETENTION=${VM_RETENTION:-2y}
 NODE_EXPORTER_VERSION=${NODE_EXPORTER_VERSION:-1.9.1}
@@ -544,15 +546,18 @@ install_if_changed "$WORK/vmalert.service" "$UNIT_DIR/vmalert.service" 0644 && C
 # Binary and robot.json live in ROBOT_DIR, owned by DEPLOY_USER, so `make deploy`
 # can replace them over ssh without sudo.
 own=${DEPLOY_USER:-root}
+# The binary that will run decides what is valid: the release's when there is
+# one. Config is checked and merged with it first; the binary goes in place
+# last, so a failure leaves the old binary with the old robot.json.
+CHECK_BIN="$ROBOT_DIR/gorai-pool"
 if [ -n "$ROBOT_BIN" ]; then
 	"$ROBOT_BIN" version >/dev/null 2>&1 || die "$ROBOT_BIN does not run on this host (wrong GORAI_POOL_CPU?)"
-	install_if_changed "$ROBOT_BIN" "$ROBOT_DIR/gorai-pool" 0755 && CHANGED[gorai-pool]=1
-	chown "$own:$own" "$ROBOT_DIR/gorai-pool"
+	CHECK_BIN="$ROBOT_BIN"
 fi
-if [ -n "$ROBOT_CONFIG" ] && [ -x "$ROBOT_DIR/gorai-pool" ]; then
-	"$ROBOT_DIR/gorai-pool" validate "$ROBOT_CONFIG" >"$WORK/validate.out" 2>&1 ||
+if [ -n "$ROBOT_CONFIG" ] && [ -x "$CHECK_BIN" ]; then
+	"$CHECK_BIN" validate "$ROBOT_CONFIG" >"$WORK/validate.out" 2>&1 ||
 		{ cat "$WORK/validate.out" >&2; die "$ROBOT_CONFIG is not a valid robot config"; }
-	"$ROBOT_DIR/gorai-pool" check-config "$ROBOT_CONFIG" >"$WORK/check.out" 2>&1 ||
+	"$CHECK_BIN" check-config "$ROBOT_CONFIG" >"$WORK/check.out" 2>&1 ||
 		{ cat "$WORK/check.out" >&2; die "$ROBOT_CONFIG has invalid settings"; }
 fi
 
@@ -588,7 +593,7 @@ if [ -n "$WEB" ]; then
 		if [ ! -f "$CONF_DIR/robot.json" ]; then
 			install -m 0664 "$ROBOT_CONFIG" "$CONF_DIR/robot.json"
 		else
-			POOL_WEB_ROBOT_DIR="$CONF_DIR" POOL_WEB_ROBOT_BIN="$ROBOT_DIR/gorai-pool" \
+			POOL_WEB_ROBOT_DIR="$CONF_DIR" POOL_WEB_ROBOT_BIN="$CHECK_BIN" \
 				"$BIN_DIR/pool-web" render "$ROBOT_CONFIG" "deploy ${RELEASE_VERSION:-release}" ||
 				die "could not merge the release's robot.json with the site's settings"
 		fi
@@ -600,6 +605,10 @@ if [ -n "$WEB" ]; then
 elif [ -n "$ROBOT_CONFIG" ]; then
 	install_if_changed "$ROBOT_CONFIG" "$ROBOT_DIR/robot.json" 0644 && CHANGED[gorai-pool]=1
 	chown "$own:$own" "$ROBOT_DIR/robot.json"
+fi
+if [ -n "$ROBOT_BIN" ]; then
+	install_if_changed "$ROBOT_BIN" "$ROBOT_DIR/gorai-pool" 0755 && CHANGED[gorai-pool]=1
+	chown "$own:$own" "$ROBOT_DIR/gorai-pool"
 fi
 
 # Only the logins the robot reads. PENTAIR_TOKEN_FILE, NATS_URL and VM_URL are set

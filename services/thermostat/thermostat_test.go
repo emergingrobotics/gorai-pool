@@ -16,12 +16,19 @@ import (
 type fakePump struct {
 	mu       sync.Mutex
 	cmds     []string
-	programs []any // "program" of each start_program
-	temps    []any // "temp_c" of each set_temperature
-	powers   []any // "on" of each set_power
+	programs []any         // "program" of each start_program
+	temps    []any         // "temp_c" of each set_temperature
+	powers   []any         // "on" of each set_power
+	gate     chan struct{} // non-nil: DoCommand waits for it to close
 }
 
 func (p *fakePump) DoCommand(_ context.Context, cmd map[string]any) (map[string]any, error) {
+	p.mu.Lock()
+	gate := p.gate
+	p.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cmds = append(p.cmds, cmd["command"].(string))

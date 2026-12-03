@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/emergingrobotics/gorai-pool/internal/cfgval"
 )
 
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -254,7 +256,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 		c.restartMarginF = m
 	}
 	for key, dst := range map[string]*bool{"preheat": &c.preheat, "enabled": &c.enabled} {
-		if err := boolean(conf[key], dst); err != nil {
+		if err := cfgval.Bool(conf[key], dst); err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
 	}
@@ -324,28 +326,6 @@ func number(v any) (float64, bool, error) {
 		return f, true, nil
 	}
 	return 0, false, fmt.Errorf("%v is not a number", v)
-}
-
-// boolean reads a JSON boolean or a "true"/"false" string into dst; absent or
-// "" leaves dst as it is.
-func boolean(v any, dst *bool) error {
-	switch x := v.(type) {
-	case nil:
-	case bool:
-		*dst = x
-	case string: // RDL ${VAR} substitutions arrive as strings
-		if x == "" {
-			return nil
-		}
-		b, err := strconv.ParseBool(x)
-		if err != nil {
-			return fmt.Errorf("%q: want true or false", x)
-		}
-		*dst = b
-	default:
-		return fmt.Errorf("want true or false")
-	}
-	return nil
 }
 
 func fToC(f float64) float64 { return (f - 32) * 5 / 9 }
