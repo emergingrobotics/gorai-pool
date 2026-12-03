@@ -461,3 +461,19 @@ func TestStatusRightAfterStart(t *testing.T) {
 		t.Fatalf("no warning 5 minutes in: %v", st["problems"])
 	}
 }
+
+func TestStatusHeatPumpStopping(t *testing.T) {
+	now := time.Now()
+	th := func(power bool) map[string]Reading {
+		return map[string]Reading{"thermostat": {At: now, Data: map[string]any{
+			"enabled": false, "heat_pump_power": power, "heat_pump_held_off": !power}}}
+	}
+	st := buildStatus(now, th(true), map[string]any{}, now.Add(-time.Hour))
+	if st["heat_pump_stopping"] != true || st["doing"] != "Off: robot disabled, turning the heat pump off" {
+		t.Fatalf("heat pump still on: %v / %v", st["heat_pump_stopping"], st["doing"])
+	}
+	st = buildStatus(now, th(false), map[string]any{}, now.Add(-time.Hour))
+	if st["heat_pump_stopping"] != false || st["doing"] != "Off: robot disabled, heat pump held off" {
+		t.Fatalf("heat pump off: %v / %v", st["heat_pump_stopping"], st["doing"])
+	}
+}

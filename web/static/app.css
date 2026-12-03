@@ -7,6 +7,7 @@
   --accent: #0a7bbd;
   --accent-text: #ffffff;
   --ok: #1d7f4e;
+  --ok-text: #ffffff;
   --warn: #a35a00;
   --bad: #b3261e;
   --bad-bg: #fdecea;
@@ -25,6 +26,7 @@
     --accent: #4fb3ea;
     --accent-text: #07131a;
     --ok: #5cc98f;
+    --ok-text: #07131a;
     --warn: #f0a94b;
     --bad: #ff8a80;
     --bad-bg: #3a1d1b;
@@ -167,3 +169,18 @@ footer { text-align: center; padding: 0 16px 24px; font-size: 0.8rem; }
 @media (max-width: 420px) {
   .status { grid-template-columns: 1fr; }
 }
+
+/* Robot switch: "working" while a change is on its way or the heat pump is
+   still being turned off. */
+.robot-ctl { display: flex; align-items: center; gap: 10px; }
+.robot-state { font-weight: 600; }
+.robot-state.working { color: var(--warn); }
+.switch.working span { background: var(--warn); animation: working 1.2s ease-in-out infinite alternate; }
+@keyframes working { from { opacity: 1; } to { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .switch.working span { animation: none; } }
+
+/* The choice in force for today. */
+button.chosen { background: var(--ok); color: var(--ok-text); border-color: var(--ok); }
+
+/* Robot off / today's schedule changed: the first thing on page 1. */
+.alert-head { grid-column: 1 / -1; color: var(--bad); font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em; font-size: 1.05rem; }

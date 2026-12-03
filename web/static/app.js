@@ -83,10 +83,59 @@ function currentValue(el) {
   return el.type === "checkbox" ? el.checked : el.value;
 }
 
+// ---- robot on/off ----------------------------------------------------------------
+//
+// The switch shows "working" from the click until the robot reports the new
+// state, and while switched off with the heat pump not yet off (the robot waits
+// for a sample to end, or 5 minutes since its last power command).
+let robotWant = null; // the state asked for, until the robot reports it
+let robotWantUntil = 0;
+let robotLast = null; // the last status
+
+function robotShow(st) {
+  if (st) robotLast = st;
+  st = robotLast;
+  const en = $('input[data-setting="enabled"]');
+  const label = $("#robot-state");
+  if (!en || !label) return;
+  if (robotWant !== null && st && (st.enabled === robotWant || Date.now() > robotWantUntil)) robotWant = null;
+  const sending = en.disabled;
+  let on = st ? !!st.enabled : en.checked;
+  let text = on ? "On" : "Off";
+  let working = false;
+  if (sending || robotWant !== null) {
+    on = sending ? en.checked : robotWant;
+    text = on ? "Turning on…" : "Turning off…";
+    working = true;
+  } else if (st && st.heat_pump_stopping) {
+    text = "Turning the heat pump off…";
+    working = true;
+  }
+  if (!sending) {
+    en.checked = on;
+    en.dataset.applied = JSON.stringify(robotWant !== null ? robotWant : on);
+  }
+  label.textContent = text;
+  label.classList.toggle("working", working);
+  en.closest(".switch").classList.toggle("working", working);
+  // Look again soon while it settles (the normal refresh is every 10 s).
+  clearTimeout(robotTimer);
+  if (working && !sending) robotTimer = setTimeout(refresh, 2000);
+}
+let robotTimer;
+
 async function applySetting(el, key, value) {
   el.disabled = true;
+  if (key === "enabled") robotShow();
   const reply = await post("/api/setting", { key, value });
   el.disabled = false;
+  if (key === "enabled") {
+    if (reply) {
+      robotWant = value;
+      robotWantUntil = Date.now() + 90000;
+    }
+    robotShow();
+  }
   if (reply) {
     el.dataset.applied = JSON.stringify(value);
     if (page === "pool") refresh();
@@ -231,8 +280,23 @@ async function refresh() {
   if (st.swim_override) t += " (today only)";
   if (st.in_swim_window) t += " · swimming window now";
   field("swim_today", t);
-  const clear = $("#clear-today");
-  if (clear) clear.hidden = !st.swim_override;
+  // Anything out of the ordinary, in red at the top.
+  const flags = [];
+  if (st.enabled === false) flags.push("Robot OFF");
+  if (st.swim_override) flags.push((today || []).length ? "Alternate schedule today" : "No swimming today");
+  const head = $("#alert-head");
+  if (head) {
+    head.textContent = flags.join(" · ");
+    head.hidden = !flags.length;
+  }
+  // Today's choice in force shows green.
+  const choice = !st.swim_override ? "clear-today" : (today || []).length ? "edit-today" : "no-swim-today";
+  for (const id of ["clear-today", "no-swim-today", "edit-today"]) {
+    const b = $("#" + id);
+    if (!b) continue;
+    b.classList.toggle("chosen", id === choice);
+    b.setAttribute("aria-pressed", String(id === choice));
+  }
   const pre = st.preheat || {};
   preheatSkipped = !!pre.skipped_today;
   field("preheat", pre.skipped_today ? "Pre-heating skipped today." : pre.text || (pre.on ? "No pre-heat needed." : "Pre-heating is off."));
@@ -244,11 +308,7 @@ async function refresh() {
   if (st.sample) {
     field("sample", `${st.sample.ok ? "OK" : "Failed"} · ${st.sample.mode || ""} · ${st.sample.age || ""}`);
   }
-  const en = $('input[data-setting="enabled"]');
-  if (en && !en.disabled && document.activeElement !== en) {
-    en.checked = !!st.enabled;
-    en.dataset.applied = JSON.stringify(!!st.enabled);
-  }
+  robotShow(st);
   if (st.timezone) chartTZ = st.timezone;
 }
 

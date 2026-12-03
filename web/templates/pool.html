@@ -2,6 +2,7 @@
 <div id="problems" class="problems" hidden></div>
 
 <section class="card status">
+  <div class="alert-head" id="alert-head" role="status" hidden></div>
   <div class="big">
     <div><span class="temp" data-field="pool_f">–</span><span class="unit">°F</span></div>
     <div class="muted small"><span data-field="pool_c"></span> · <span data-field="pool_age"></span></div>
@@ -40,7 +41,7 @@
 <section class="card">
   <div class="row between">
     <h2>Robot</h2>
-    {{template "input" .}}
+    <div class="robot-ctl"><span class="robot-state" id="robot-state" aria-live="polite"></span>{{template "input" .}}</div>
   </div>
   <p class="small muted">{{.Help}}</p>
 </section>
@@ -62,9 +63,9 @@
   <h2>Swimming today</h2>
   <p data-field="swim_today">–</p>
   <div class="row wrap">
-    <button type="button" id="no-swim-today">No swimming today</button>
-    <button type="button" id="clear-today" hidden>Back to normal</button>
-    <button type="button" id="edit-today">Different times today…</button>
+    <button type="button" id="clear-today" aria-pressed="false">Normal</button>
+    <button type="button" id="no-swim-today" aria-pressed="false">No swimming today</button>
+    <button type="button" id="edit-today" aria-pressed="false">Different times today…</button>
   </div>
   <div id="today-editor" hidden>
     <div class="windows" data-today data-value="[]"><div class="rows"></div><button type="button" class="add">+ Add a window</button></div>

@@ -525,6 +525,10 @@ func buildStatus(now time.Time, latest map[string]Reading, vals map[string]any, 
 		enabled = v
 	}
 	out["enabled"] = enabled
+	// Switched off but the heat pump not off yet: the robot waits for a sample
+	// to end, or for 5 minutes since its last power command.
+	stopping := !enabled && th["heat_pump_power"] == true
+	out["heat_pump_stopping"] = stopping
 
 	// Robot health.
 	if th == nil && now.Sub(started) > 2*time.Minute {
@@ -589,6 +593,8 @@ func buildStatus(now time.Time, latest map[string]Reading, vals map[string]any, 
 	program, _ := pump["active_program_name"].(string)
 	var doing string
 	switch {
+	case stopping:
+		doing = "Off: robot disabled, turning the heat pump off"
 	case !enabled:
 		doing = "Off: robot disabled, heat pump held off"
 	case th["preheating"] == true:
