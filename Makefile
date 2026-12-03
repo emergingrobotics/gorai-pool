@@ -53,7 +53,7 @@ COMPOSE := docker compose --env-file .envrc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs uninstall-services alerts-check aws-env aws-publish aws-install aws-start aws-stop aws-status aws-alerts aws-test-alert clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs uninstall-services alerts-check aws-env aws-publish aws-install aws-start aws-stop aws-status aws-alerts aws-test-alert aws-web-cognito aws-ports web-test web-run clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -81,7 +81,8 @@ test-race: ## Run unit tests with the race detector
 alerts-check: ## Validate alerts.yml with vmalert -dryRun
 	docker run --rm -v $(CURDIR)/alerts.yml:/alerts.yml:ro victoriametrics/vmalert:v1.110.0 -dryRun -rule=/alerts.yml
 
-check: ## gofmt check, go vet, tests with -race
+check: web-test
+check: ## gofmt check, go vet, tests with -race (robot and web site)
 	@test -z "$$(gofmt -l .)" || { gofmt -l .; echo "gofmt needed"; exit 1; }
 	go vet ./...
 	go test -race ./...
@@ -129,14 +130,19 @@ vm-down: ## Local test: stop the VictoriaMetrics container (data stays in data/v
 vm-logs: ## Local test: follow the VictoriaMetrics container logs
 	docker logs -f $(VM_CONTAINER)
 
-deploy: build-cross ## Update the robot on GORAI_POOL_HOST (binary + robot.json; validated, then restarted)
+deploy: build-cross ## Update the robot on GORAI_POOL_HOST (binary + robot.json, merged with the web site's settings; validated, then restarted)
 	$(REQUIRE_HOST)
 	@ssh $(GORAI_POOL_HOST) 'test -w $(ROBOT_DIR) && systemctl cat gorai-pool.service >/dev/null 2>&1' || { echo "gorai-pool is not installed on $(GORAI_POOL_HOST): make install-services first"; exit 1; }
 	scp -q $(CROSS_BINARY) $(GORAI_POOL_HOST):$(ROBOT_DIR)/gorai-pool.new
 	scp -q $(ROBOT_CONFIG) $(GORAI_POOL_HOST):$(ROBOT_DIR)/robot.new.json
 	ssh $(GORAI_POOL_HOST) 'set -e; cd $(ROBOT_DIR); chmod 0755 gorai-pool.new; \
 		./gorai-pool.new validate robot.new.json >/dev/null || { ./gorai-pool.new validate robot.new.json; rm -f gorai-pool.new robot.new.json; exit 1; }; \
-		mv -f gorai-pool.new gorai-pool; mv -f robot.new.json robot.json; \
+		./gorai-pool.new check-config robot.new.json >/dev/null || { ./gorai-pool.new check-config robot.new.json; rm -f gorai-pool.new robot.new.json; exit 1; }; \
+		mv -f gorai-pool.new gorai-pool; \
+		if [ -d conf ] && command -v pool-web >/dev/null; then \
+			POOL_WEB_ROBOT_DIR=$(ROBOT_DIR)/conf POOL_WEB_ROBOT_BIN=$(ROBOT_DIR)/gorai-pool pool-web render robot.new.json "make deploy $(shell git describe --always --dirty)"; \
+			rm -f robot.new.json; \
+		else mv -f robot.new.json robot.json; fi; \
 		echo "restarting gorai-pool (a running sample gets up to 3m to finish)"; \
 		sudo -n systemctl restart gorai-pool.service; sleep 5; \
 		systemctl is-active --quiet gorai-pool.service || { journalctl -u gorai-pool -n 30 --no-pager; exit 1; }; \
@@ -173,10 +179,12 @@ uninstall-services: ## Remove the whole stack + data from UNINSTALL_HOST=<host> 
 		scp -q $(UNINSTALL_HOST):$$a "$$HOME/$$a" && echo "data archive: $$HOME/$$a (also ~/$$a on $(UNINSTALL_HOST))"; \
 	fi
 
-aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins and ALERT_* delivery settings from .envrc in SSM (POOL_ENV_PARAMETER)
+aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins and ALERT_* delivery settings from .envrc in SSM (POOL_ENV_PARAMETER; keeps the web site's POOL_WEB_* lines)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
 	@f=$$(mktemp); trap 'rm -f "$$f"' EXIT; chmod 600 "$$f"; \
-	sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((PENTAIR|AQUATEMP|ALERT)_[A-Z0-9_]+=.*)$$/\2/p' .envrc | grep -v '^PENTAIR_TOKEN_FILE=' > "$$f"; \
+	sed -nE 's/^[[:space:]]*(export[[:space:]]+)?((PENTAIR|AQUATEMP|ALERT|POOL_WEB)_[A-Z0-9_]+=.*)$$/\2/p' .envrc | grep -v '^PENTAIR_TOKEN_FILE=' > "$$f"; \
+	grep -q '^POOL_WEB_' "$$f" || { $(AWS_POOL) ssm get-parameter --name $(POOL_ENV_PARAMETER) --with-decryption \
+		--query Parameter.Value --output text 2>/dev/null | grep '^POOL_WEB_' >> "$$f" || true; }; \
 	grep -q '^PENTAIR_USERNAME=.' "$$f" && grep -q '^AQUATEMP_USERNAME=.' "$$f" || { echo ".envrc needs PENTAIR_USERNAME and AQUATEMP_USERNAME"; exit 1; }; \
 	$(AWS_POOL) ssm put-parameter --name $(POOL_ENV_PARAMETER) --type SecureString --overwrite \
 		--value "file://$$f" --query Version --output text >/dev/null && \
@@ -185,15 +193,19 @@ aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins and ALERT_* delivery sett
 # Releases are built from the committed HEAD only: a clean export per commit in
 # bin/aws-release/<sha>/ (GOWORK=off: tagged dependencies, never the workspace's
 # local checkouts), so uncommitted work in this checkout is never published.
-aws-publish: ## AWS: build the committed HEAD and copy it (binary, robot.json, alerts.yml, installer, VERSION) to S3; installs nothing
+aws-publish: ## AWS: build the committed HEAD and copy it (robot, web site, robot.json, alerts.yml, installer, VERSION) to S3; installs nothing
 	@sha=$$(git rev-parse HEAD); v=$$(git describe --always); d=bin/aws-release/$$sha; \
 	if [ ! -f "$$d/gorai-pool" ]; then \
 		mkdir -p "$$d" && git archive "$$sha" | tar -x -C "$$d" && \
 		(cd "$$d" && GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o gorai-pool .) || exit 1; \
 	fi; \
+	if [ -d "$$d/web" ] && [ ! -f "$$d/pool-web" ]; then \
+		(cd "$$d/web" && GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o ../pool-web .) || exit 1; \
+	fi; \
 	echo "$$v" > "$$d/VERSION"; \
 	b=$(POOL_BUCKET); \
-	for f in gorai-pool robot.json alerts.yml scripts/install-services.sh VERSION; do \
+	for f in gorai-pool pool-web robot.json alerts.yml scripts/install-services.sh VERSION; do \
+		[ -f "$$d/$$f" ] || continue; \
 		$(AWS_POOL) s3 cp --quiet "$$d/$$f" "s3://$$b/release/$$(basename $$f)" || exit 1; \
 	done; \
 	echo "published $$v (committed HEAD) to s3://$$b/release/ (make aws-install to install it)"; \
@@ -210,11 +222,29 @@ aws-start: ## AWS: enable and start the robot on er-pool (it will drive the pump
 aws-stop: ## AWS: stop and disable the robot on er-pool (stays off across reboots and installs)
 	@SSM_TIMEOUT=300 $(AWS_SSM) 'systemctl disable --now gorai-pool' 'echo "gorai-pool: $$(systemctl is-enabled gorai-pool), $$(systemctl is-active gorai-pool)"'
 
-aws-status: ## AWS: robot, NATS, VictoriaMetrics, monitoring, ZeroTier and the dev bootstrap on er-pool (via SSM)
-	@$(AWS_SSM) 'for u in gorai-pool nats-server victoriametrics node_exporter vmalert alertmanager zerotier-one er-dev-bootstrap; do printf "%-17s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done' \
+aws-status: ## AWS: robot, web site, NATS, VictoriaMetrics, monitoring, ZeroTier and the dev bootstrap on er-pool (via SSM)
+	@$(AWS_SSM) 'for u in gorai-pool gorai-pool-web caddy nats-server victoriametrics node_exporter vmalert alertmanager zerotier-one er-dev-bootstrap; do printf "%-17s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done' \
 		'zerotier-cli listnetworks | tail -n +2'
 	@b=$(POOL_BUCKET); echo "published release: $$($(AWS_POOL) s3 cp --quiet s3://$$b/release/VERSION - 2>/dev/null || echo none)"; \
 	$(AWS_POOL) s3 ls s3://$$b/release/ | sed 's/^/  /'
+
+# The web site's login: Cognito group + app client, and the site's settings
+# (POOL_WEB_*) into the robot's SSM parameter. Then make aws-install.
+COGNITO_PROFILE ?= $(or $(call envrc,COGNITO_PROFILE),$(POOL_AWS_PROFILE))
+COGNITO_POOL_ID ?= $(or $(call envrc,COGNITO_POOL_ID),us-east-1_lgo6BIh5I)
+POOL_WEB_HOST   ?= $(or $(call envrc,POOL_WEB_HOST),pool.emergingrobotics.ai)
+POOL_WEB_USERS  ?= $(call envrc,POOL_WEB_USERS)
+aws-web-cognito: ## AWS: Cognito group + app client for the web site; its settings into SSM (POOL_WEB_USERS="a@b c@d" joins them to the group)
+	@COGNITO_PROFILE=$(COGNITO_PROFILE) COGNITO_POOL_ID=$(COGNITO_POOL_ID) POOL_WEB_HOST=$(POOL_WEB_HOST) \
+		POOL_WEB_USERS="$(POOL_WEB_USERS)" POOL_AWS_PROFILE=$(POOL_AWS_PROFILE) POOL_AWS_REGION=$(POOL_AWS_REGION) \
+		POOL_ENV_PARAMETER=$(POOL_ENV_PARAMETER) scripts/aws-web-cognito.sh
+
+# Every listening socket on er-pool: only ZeroTier, Caddy (80/443) and sshd on
+# ZeroTier may face the network; the security group admits only 80, 443, 9993.
+aws-ports: ## AWS: listening sockets on er-pool, and what the security group lets in
+	@$(AWS_SSM) "ss -Hltnu | awk '{print \$$1, \$$5}' | sort -u"
+	@$(AWS_POOL) ec2 describe-security-groups --filters Name=group-name,Values=er-pool-sg \
+		--query 'SecurityGroups[].IpPermissions[].[IpProtocol,FromPort,ToPort]' --output text | sed 's/^/  sg allows: /'
 
 # Alertmanager's view on er-pool: what is firing now (Watchdog always is) and any silences.
 aws-alerts: ## AWS: list firing alerts and silences on er-pool (via SSM)
@@ -225,6 +255,18 @@ aws-alerts: ## AWS: list firing alerts and silences on er-pool (via SSM)
 aws-test-alert: ## AWS: send a test alert through er-pool's Alertmanager (resolves in 5m)
 	@$(AWS_SSM) 'amtool --alertmanager.url=http://127.0.0.1:9093 alert add TestAlert severity=warning host=$$(hostname) --annotation=summary="test alert from make aws-test-alert: delivery works" --end=$$(date -u -d +5min +%Y-%m-%dT%H:%M:%SZ)' \
 		'echo "sent; check your phone"'
+
+web-test: ## Web site: gofmt, vet and tests (its own module, ./web)
+	@test -z "$$(gofmt -l web)" || { gofmt -l web; echo "gofmt needed"; exit 1; }
+	cd web && GOWORK=off go vet ./... && GOWORK=off go test -race ./...
+
+# Local preview without Cognito, against a robot's bus (HOST=<zerotier ip> for
+# er-pool, read-only by default: changes are not sent unless WEB_LIVE=1).
+web-run: ## Web site: run it locally on http://localhost:8099 as a dev user (HOST=<robot host>)
+	@d=$$(mktemp -d); cp $(ROBOT_CONFIG) "$$d/robot.json"; echo "robot.json copy in $$d"; \
+	cd web && GOWORK=off POOL_WEB_BASE_URL=http://localhost:8099 POOL_WEB_LISTEN=127.0.0.1:8099 POOL_WEB_DEV_USER=dev@localhost \
+		NATS_URL=$(TOOL_NATS) VM_URL=http://$(or $(HOST),localhost):8428 VMALERT_URL=none \
+		POOL_WEB_READONLY=$(if $(WEB_LIVE),,1) POOL_WEB_ROBOT_DIR="$$d" POOL_WEB_ROBOT_BIN=none POOL_WEB_RESTART_CMD=true go run .
 
 clean: ## Remove build output
 	rm -rf bin/

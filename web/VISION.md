@@ -1,7 +1,8 @@
 # Pool control website: vision
 
-Status: **vision** (nothing built). Decisions taken 2026-12-02 are at the end. Next: a
-design/spec.
+Status: **built** (2026-12-02). How it works and where things live: [README.md](README.md).
+Decisions taken 2026-12-02 are at the end; where the build differs from the first draft
+below, the text says so.
 
 ## Why
 
@@ -107,7 +108,8 @@ deploy (`make aws-install`, `make deploy`) overwrites `/opt/gorai-pool/robot.jso
   live change is sent as a command and written to `robot.json` (no restart: the robot is
   already running the new value). A restart change is written, validated, and the robot
   restarted.
-- **The site keeps a record of what people changed**: `/etc/gorai-pool/web-settings.json`,
+- **The site keeps a record of what people changed**: `web-settings.json` (built: in
+  `/opt/gorai-pool/conf/`, next to `robot.json`),
   each changed setting's path in `robot.json` → its value. The repo's `robot.json` holds the
   defaults; the host's `robot.json` is always *repo defaults + those changes*.
 - **A deploy does not lose choices.** `make deploy` and `make aws-install` build the
@@ -123,9 +125,9 @@ change on the site, a rollback, or a deploy — the current file is renamed with
 timestamp, then the new file is written in its place:
 
 ```
-/opt/gorai-pool/robot.json                          ← in use
-/opt/gorai-pool/versions/robot.20261202T151530Z.json  ← what it replaced
-/opt/gorai-pool/versions/robot.20261202T140012Z.json
+/opt/gorai-pool/conf/robot.json                          ← in use (/opt/gorai-pool/robot.json links here)
+/opt/gorai-pool/conf/versions/robot.20261202T151530Z.json  ← what it replaced
+/opt/gorai-pool/conf/versions/robot.20261202T140012Z.json
 ...
 ```
 
@@ -136,8 +138,8 @@ timestamp, then the new file is written in its place:
   Cognito email, or `deploy <commit>`), why (the setting changed, rollback, deploy), and
   the release it ran under. That is what the History list shows.
 - The rename and write are atomic (write the new file to a temp name in the same
-  directory, rename the old one into `versions/`, rename the new one into place), so the
-  robot never sees a half-written file. If validation of the new file fails, nothing is
+  directory, hard-link the old one into `versions/`, rename the new one into place), so the
+  robot never sees a half-written or missing file. If validation of the new file fails, nothing is
   renamed.
 - Versions are kept indefinitely (a few KB each); pruning, if ever needed, is a later
   decision.
@@ -205,10 +207,12 @@ service is the wrong "off": it would also stop the recording and the alerts.
   security group opens **TCP 80 and 443** to the internet (80 only for the certificate
   challenge and the redirect to HTTPS); DNS is an A record to er-pool's Elastic IP. This is
   the first internet-facing port on the host, so: Caddy is the only thing listening on
-  80/443; NATS (4222/8222), VictoriaMetrics (8428), Alertmanager, vmalert, node_exporter
-  and the robot's dashboard stay bound to `127.0.0.1` (checked by a `make` target that
-  lists every listening socket); HSTS; Caddy rate-limits `/login` and `/callback`;
-  unattended security upgrades on.
+  80/443 in the security group. NATS (4222) and VictoriaMetrics (8428) also listen on
+  the ZeroTier address for `make watch` and vmui, but the security group admits only
+  80, 443 and 9993; the rest (Alertmanager, vmalert, node_exporter, the robot's
+  dashboard) is bound to `127.0.0.1`. `make aws-ports` lists both. HSTS; `/login` and
+  `/callback` are rate-limited by the site itself (Caddy has no built-in limiter);
+  Ubuntu's unattended security upgrades stay on.
 - The server talks to NATS and VictoriaMetrics on `localhost` only.
 - Audit: every change goes to a NATS event (`gorai.pool.web.event`, recorded to
   VictoriaMetrics like the others) and the site's log, with the user's email.
@@ -225,8 +229,9 @@ service is the wrong "off": it would also stop the recording and the alerts.
 - Its own Go module in `./web` (its own `go.mod`). It does not import the robot's
   services; a new `robot.json` is checked with `gorai-pool validate` before it is used, and
   the site's own range checks mirror the robot's for instant feedback in the form.
-- Needs write access to `/opt/gorai-pool/robot.json` and `versions/` (it runs as the same
-  service user as the robot) and permission to restart only `gorai-pool`.
+- Runs as its own user `gorai-web`, which owns `/opt/gorai-pool/conf/` (robot.json and its
+  versions) and nothing else; the robot binary is not writable by it. It may restart only
+  `gorai-pool.service`, through a polkit rule (no sudo).
 - Installed and updated by the existing flow: `make aws-publish` ships it with the robot,
   `install-services.sh` adds the `gorai-pool-web` and `caddy` units, `make deploy` updates
   it.

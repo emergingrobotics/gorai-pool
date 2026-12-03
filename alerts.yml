@@ -37,7 +37,7 @@ groups:
       - alert: ServiceDown
         expr: >-
           node_systemd_unit_state{state="active",
-            name=~"(nats-server|victoriametrics|vmalert|alertmanager|zerotier-one)[.]service"} == 0
+            name=~"(nats-server|victoriametrics|vmalert|alertmanager|zerotier-one|gorai-pool-web|caddy)[.]service"} == 0
         for: 2m
         labels: { severity: critical }
         annotations:

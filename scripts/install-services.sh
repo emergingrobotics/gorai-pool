@@ -64,6 +64,19 @@
 #   ALERT_HEARTBEAT_URL                              dead man's switch (healthchecks.io ping URL):
 #                                                    the always-firing Watchdog alert is POSTed every minute
 #
+# The control web site (web/VISION.md), when the release has it:
+#   WEB_BIN            pool-web next to ROBOT_BIN, if there
+#   WEB_USER           gorai-web             (system user the site runs as; DEPLOY_USER joins its group)
+#   WEB_PORT           8090                  (127.0.0.1; Caddy proxies to it)
+#   CADDY_VERSION      2.11.9
+# With pool-web installed, robot.json lives in /opt/gorai-pool/conf/ (owned by
+# WEB_USER; /opt/gorai-pool/robot.json links to it) with every earlier version in
+# conf/versions/, and a release's robot.json is merged with the settings people
+# changed on the site (pool-web render) instead of replacing them. The site's
+# settings are the POOL_WEB_* lines of ROBOT_ENV (-> /etc/gorai-pool/web.env);
+# with POOL_WEB_BASE_URL=https://<host>, Caddy serves <host> on ports 80/443
+# with a Let's Encrypt certificate (data in DATA_DIR/caddy).
+#
 # The robot can run only once its binary, robot.json and env file are in place;
 # until then the rest runs on its own.
 
@@ -91,6 +104,17 @@ ROBOT_CONFIG=${ROBOT_CONFIG:-}
 ROBOT_ENV=${ROBOT_ENV:-}
 ROBOT_START=${ROBOT_START:-1}
 ALERT_RULES=${ALERT_RULES:-}
+WEB_BIN=${WEB_BIN:-}
+if [ -z "$WEB_BIN" ] && [ -n "$ROBOT_BIN" ] && [ -f "$(dirname "$ROBOT_BIN")/pool-web" ]; then
+	WEB_BIN="$(dirname "$ROBOT_BIN")/pool-web"
+fi
+WEB_USER=${WEB_USER:-gorai-web}
+WEB_PORT=${WEB_PORT:-8090}
+CADDY_VERSION=${CADDY_VERSION:-2.11.9}
+RELEASE_VERSION=
+if [ -n "$ROBOT_CONFIG" ] && [ -f "$(dirname "$ROBOT_CONFIG")/VERSION" ]; then
+	RELEASE_VERSION=$(head -1 "$(dirname "$ROBOT_CONFIG")/VERSION")
+fi
 if [ -z "$ALERT_RULES" ] && [ -n "$ROBOT_CONFIG" ] && [ -f "$(dirname "$ROBOT_CONFIG")/alerts.yml" ]; then
 	ALERT_RULES="$(dirname "$ROBOT_CONFIG")/alerts.yml"
 fi
@@ -108,6 +132,10 @@ SUDOERS_FILE=/etc/sudoers.d/gorai-pool
 VM_SCRAPE_CONF=/etc/victoriametrics/scrape.yml
 ALERT_RULES_FILE=/etc/gorai-pool/alerts.yml
 AM_DIR=/etc/alertmanager
+CONF_DIR=$ROBOT_DIR/conf
+WEB_ENV_FILE=/etc/gorai-pool/web.env
+POLKIT_RULE=/etc/polkit-1/rules.d/50-gorai-pool-web.rules
+CADDY_DIR=/etc/caddy
 
 log() { printf '\033[36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -115,7 +143,7 @@ die() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" -eq 0 ] || die "run as root (sudo $0)"
 command -v systemctl >/dev/null || die "systemd is required"
 [ -z "$DEPLOY_USER" ] || id "$DEPLOY_USER" >/dev/null 2>&1 || die "DEPLOY_USER $DEPLOY_USER does not exist"
-for f in "$ROBOT_BIN" "$ROBOT_CONFIG" "$ROBOT_ENV" "$ALERT_RULES"; do
+for f in "$ROBOT_BIN" "$ROBOT_CONFIG" "$ROBOT_ENV" "$ALERT_RULES" "$WEB_BIN"; do
 	[ -z "$f" ] || [ -f "$f" ] || die "no such file: $f"
 done
 for c in curl tar sha256sum install; do
@@ -138,6 +166,12 @@ fetch() { curl -fsSL --retry 3 -o "$WORK/$2" "$1" || die "download failed: $1"; 
 # verify FILE SUMS: check FILE against its line in the SUMS file.
 verify() {
 	(cd "$WORK" && grep -E "[[:space:]]\*?$1\$" "$2" | sha256sum -c --quiet -) ||
+		die "checksum mismatch for $1"
+}
+
+# verify512 FILE SUMS: like verify, for SHA-512 sums files (Caddy's).
+verify512() {
+	(cd "$WORK" && grep -E "[[:space:]]\*?$1\$" "$2" | sha512sum -c --quiet -) ||
 		die "checksum mismatch for $1"
 }
 
@@ -365,7 +399,7 @@ install_release node_exporter "$NODE_EXPORTER_VERSION" "$(version_of "$BIN_DIR/n
 # The systemd collector reports the state and restart count of the stack's units
 # ([.] not \. : systemd would eat the backslash).
 simple_unit "node_exporter: host metrics for gorai-pool" \
-	"$BIN_DIR/node_exporter --web.listen-address=127.0.0.1:$NODE_EXPORTER_PORT --collector.systemd --collector.systemd.enable-restarts-metrics --collector.systemd.unit-include=(gorai-pool|nats-server|victoriametrics|vmalert|alertmanager|node_exporter|zerotier-one|ssh)[.]service" \
+	"$BIN_DIR/node_exporter --web.listen-address=127.0.0.1:$NODE_EXPORTER_PORT --collector.systemd --collector.systemd.enable-restarts-metrics --collector.systemd.unit-include=(gorai-pool|gorai-pool-web|caddy|nats-server|victoriametrics|vmalert|alertmanager|node_exporter|zerotier-one|ssh)[.]service" \
 	>"$WORK/node_exporter.service"
 install_if_changed "$WORK/node_exporter.service" "$UNIT_DIR/node_exporter.service" 0644 && CHANGED[node_exporter]=1
 
@@ -513,11 +547,55 @@ if [ -n "$ROBOT_BIN" ]; then
 	install_if_changed "$ROBOT_BIN" "$ROBOT_DIR/gorai-pool" 0755 && CHANGED[gorai-pool]=1
 	chown "$own:$own" "$ROBOT_DIR/gorai-pool"
 fi
-if [ -n "$ROBOT_CONFIG" ]; then
-	if [ -x "$ROBOT_DIR/gorai-pool" ]; then
-		"$ROBOT_DIR/gorai-pool" validate "$ROBOT_CONFIG" >"$WORK/validate.out" 2>&1 ||
-			{ cat "$WORK/validate.out" >&2; die "$ROBOT_CONFIG is not a valid robot config"; }
+if [ -n "$ROBOT_CONFIG" ] && [ -x "$ROBOT_DIR/gorai-pool" ]; then
+	"$ROBOT_DIR/gorai-pool" validate "$ROBOT_CONFIG" >"$WORK/validate.out" 2>&1 ||
+		{ cat "$WORK/validate.out" >&2; die "$ROBOT_CONFIG is not a valid robot config"; }
+	"$ROBOT_DIR/gorai-pool" check-config "$ROBOT_CONFIG" >"$WORK/check.out" 2>&1 ||
+		{ cat "$WORK/check.out" >&2; die "$ROBOT_CONFIG has invalid settings"; }
+fi
+
+# --- control web site ------------------------------------------------------------
+
+if [ -n "$WEB_BIN" ]; then
+	install_if_changed "$WEB_BIN" "$BIN_DIR/pool-web" 0755 && CHANGED[gorai-pool-web]=1
+fi
+WEB=
+[ -x "$BIN_DIR/pool-web" ] && WEB=1
+if [ -n "$WEB" ]; then
+	if ! id "$WEB_USER" >/dev/null 2>&1; then
+		log "creating system user $WEB_USER"
+		useradd --system --no-create-home --home-dir "$CONF_DIR" --shell /usr/sbin/nologin "$WEB_USER"
 	fi
+	if [ -n "$DEPLOY_USER" ] && ! id -nG "$DEPLOY_USER" | grep -qw "$WEB_USER"; then
+		log "adding $DEPLOY_USER to $WEB_USER (make deploy writes robot.json in $CONF_DIR)"
+		usermod -aG "$WEB_USER" "$DEPLOY_USER"
+	fi
+	# conf/: robot.json and its versions, writable by the site and the deploy
+	# user (group, setgid); the robot binary next to it is not.
+	install -d -m 2775 -o "$WEB_USER" -g "$WEB_USER" "$CONF_DIR" "$CONF_DIR/versions"
+	if [ -f "$ROBOT_DIR/robot.json" ] && [ ! -L "$ROBOT_DIR/robot.json" ]; then
+		[ -f "$CONF_DIR/robot.json" ] || cp -p "$ROBOT_DIR/robot.json" "$CONF_DIR/robot.json"
+		log "robot.json moves to $CONF_DIR (the site keeps its versions there)"
+		ln -sfn conf/robot.json "$ROBOT_DIR/robot.json.new"
+		mv -Tf "$ROBOT_DIR/robot.json.new" "$ROBOT_DIR/robot.json"
+	fi
+	[ -e "$ROBOT_DIR/robot.json" ] || [ -L "$ROBOT_DIR/robot.json" ] || ln -sfn conf/robot.json "$ROBOT_DIR/robot.json"
+	[ -z "$RELEASE_VERSION" ] || printf '%s\n' "$RELEASE_VERSION" >"$CONF_DIR/VERSION"
+	if [ -n "$ROBOT_CONFIG" ]; then
+		before=$(sha256sum "$CONF_DIR/robot.json" 2>/dev/null || true)
+		if [ ! -f "$CONF_DIR/robot.json" ]; then
+			install -m 0664 "$ROBOT_CONFIG" "$CONF_DIR/robot.json"
+		else
+			POOL_WEB_ROBOT_DIR="$CONF_DIR" POOL_WEB_ROBOT_BIN="$ROBOT_DIR/gorai-pool" \
+				"$BIN_DIR/pool-web" render "$ROBOT_CONFIG" "deploy ${RELEASE_VERSION:-release}" ||
+				die "could not merge the release's robot.json with the site's settings"
+		fi
+		[ "$before" = "$(sha256sum "$CONF_DIR/robot.json")" ] || CHANGED[gorai-pool]=1
+	fi
+	chown -R "$WEB_USER:$WEB_USER" "$CONF_DIR"
+	find "$CONF_DIR" -type d -exec chmod 2775 {} +
+	find "$CONF_DIR" -type f -exec chmod 0664 {} +
+elif [ -n "$ROBOT_CONFIG" ]; then
 	install_if_changed "$ROBOT_CONFIG" "$ROBOT_DIR/robot.json" 0644 && CHANGED[gorai-pool]=1
 	chown "$own:$own" "$ROBOT_DIR/robot.json"
 fi
@@ -596,6 +674,150 @@ if [ -n "$DEPLOY_USER" ]; then
 		log "adding $DEPLOY_USER to systemd-journal (journalctl -u gorai-pool without sudo; next login)"
 		usermod -aG systemd-journal "$DEPLOY_USER"
 	fi
+fi
+
+# The site's settings: the POOL_WEB_* lines of ROBOT_ENV.
+WEB_HOST=
+if [ -n "$WEB" ] && [ -n "$ROBOT_ENV" ]; then
+	{
+		echo "# Managed by gorai-pool scripts/install-services.sh (POOL_WEB_* lines of ROBOT_ENV); edits are overwritten."
+		sed -nE 's/^[[:space:]]*(export[[:space:]]+)?(POOL_WEB_[A-Z0-9_]+=.*)$/\2/p' "$ROBOT_ENV" | grep -v '^POOL_WEB_DEV_USER=' || true
+	} >"$WORK/web.env"
+	install_if_changed "$WORK/web.env" "$WEB_ENV_FILE" 0640 && CHANGED[gorai-pool-web]=1
+	chown "root:$WEB_USER" "$WEB_ENV_FILE"
+	chmod 0640 "$WEB_ENV_FILE"
+fi
+if [ -n "$WEB" ] && [ -f "$WEB_ENV_FILE" ]; then
+	WEB_HOST=$(sed -nE 's#^POOL_WEB_BASE_URL=["'\'']?https://([A-Za-z0-9.-]+)/?["'\'']?$#\1#p' "$WEB_ENV_FILE" | tail -1)
+fi
+
+if [ -n "$WEB_HOST" ]; then
+	cat >"$WORK/gorai-pool-web.service" <<UNIT_END
+# Managed by gorai-pool scripts/install-services.sh; edits are overwritten.
+[Unit]
+Description=gorai-pool control web site ($WEB_HOST)
+After=network-online.target nats-server.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=$WEB_USER
+Group=$WEB_USER
+EnvironmentFile=$WEB_ENV_FILE
+Environment=POOL_WEB_LISTEN=127.0.0.1:$WEB_PORT
+Environment=POOL_WEB_ROBOT_DIR=$CONF_DIR
+Environment=POOL_WEB_ROBOT_BIN=$ROBOT_DIR/gorai-pool
+Environment=NATS_URL=nats://127.0.0.1:$NATS_PORT
+Environment=VM_URL=http://127.0.0.1:$VM_PORT
+Environment=VMALERT_URL=http://127.0.0.1:$VMALERT_PORT
+ExecStart=$BIN_DIR/pool-web
+Restart=always
+RestartSec=5
+UMask=0002
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=$CONF_DIR
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
+UNIT_END
+	install_if_changed "$WORK/gorai-pool-web.service" "$UNIT_DIR/gorai-pool-web.service" 0644 && CHANGED[gorai-pool-web]=1
+
+	# The site may restart the robot (to apply a setting), and nothing else.
+	cat >"$WORK/polkit.rules" <<RULES_END
+// Managed by gorai-pool scripts/install-services.sh; edits are overwritten.
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.freedesktop.systemd1.manage-units" &&
+      action.lookup("unit") == "gorai-pool.service" &&
+      action.lookup("verb") == "restart" &&
+      subject.user == "$WEB_USER") {
+    return polkit.Result.YES;
+  }
+});
+RULES_END
+	install -d -m 0750 -g polkitd /etc/polkit-1/rules.d 2>/dev/null || install -d -m 0755 /etc/polkit-1/rules.d
+	install_if_changed "$WORK/polkit.rules" "$POLKIT_RULE" 0644 || true
+
+	# --- Caddy: HTTPS for the site ---
+	have=$(version_of "$BIN_DIR/caddy" version)
+	if [ "$have" != "$CADDY_VERSION" ]; then
+		log "installing caddy $CADDY_VERSION (have: ${have:-none})"
+		base="https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION"
+		tgz="caddy_${CADDY_VERSION}_linux_$ARCH.tar.gz"
+		fetch "$base/$tgz" "$tgz"
+		fetch "$base/caddy_${CADDY_VERSION}_checksums.txt" caddy.sums
+		verify512 "$tgz" caddy.sums
+		tar -xzf "$WORK/$tgz" -C "$WORK" caddy
+		install -m 0755 "$WORK/caddy" "$BIN_DIR/caddy"
+		CHANGED[caddy]=1
+	else
+		log "caddy $CADDY_VERSION already installed"
+	fi
+	id caddy >/dev/null 2>&1 || useradd --system --no-create-home --home-dir "$DATA_DIR/caddy" --shell /usr/sbin/nologin caddy
+	install -d -m 0750 -o caddy -g caddy "$DATA_DIR/caddy"
+	install -d -m 0755 "$CADDY_DIR"
+	cat >"$WORK/Caddyfile" <<CADDY_END
+# Managed by gorai-pool scripts/install-services.sh; edits are overwritten.
+{
+	admin off
+}
+
+$WEB_HOST {
+	encode gzip
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	reverse_proxy 127.0.0.1:$WEB_PORT
+}
+CADDY_END
+	"$BIN_DIR/caddy" validate --adapter caddyfile --config "$WORK/Caddyfile" >"$WORK/caddy.out" 2>&1 ||
+		{ cat "$WORK/caddy.out" >&2; die "generated Caddyfile is invalid"; }
+	install_if_changed "$WORK/Caddyfile" "$CADDY_DIR/Caddyfile" 0644 && CHANGED[caddy]=1
+	cat >"$WORK/caddy.service" <<CUNIT_END
+# Managed by gorai-pool scripts/install-services.sh; edits are overwritten.
+[Unit]
+Description=Caddy: HTTPS for the gorai-pool web site ($WEB_HOST)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+RequiresMountsFor=$DATA_DIR/caddy
+
+[Service]
+Type=notify
+User=caddy
+Group=caddy
+Environment=XDG_DATA_HOME=$DATA_DIR/caddy XDG_CONFIG_HOME=$DATA_DIR/caddy
+ExecStart=$BIN_DIR/caddy run --environ --config $CADDY_DIR/Caddyfile --adapter caddyfile
+TimeoutStopSec=10
+Restart=always
+RestartSec=5
+LimitNOFILE=65536
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=$DATA_DIR/caddy
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+
+[Install]
+WantedBy=multi-user.target
+CUNIT_END
+	install_if_changed "$WORK/caddy.service" "$UNIT_DIR/caddy.service" 0644 && CHANGED[caddy]=1
 fi
 
 ROBOT_READY=1
@@ -691,6 +913,23 @@ elif [ -n "$ROBOT_READY" ]; then
 	fi
 fi
 
+WEB_STATE="not installed (no pool-web in the release, or no POOL_WEB_BASE_URL)"
+if [ -n "$WEB_HOST" ]; then
+	port_free "$WEB_PORT" gorai-pool-web
+	systemctl daemon-reload
+	for svc in gorai-pool-web caddy; do
+		systemctl enable --quiet "$svc"
+		if [ -n "${CHANGED[$svc]:-}" ] || ! systemctl is-active --quiet "$svc"; then
+			log "(re)starting $svc"
+			systemctl restart "$svc"
+		else
+			log "$svc unchanged and running"
+		fi
+	done
+	wait_ok gorai-pool-web "http://127.0.0.1:$WEB_PORT/healthz"
+	WEB_STATE="https://$WEB_HOST (pool-web on 127.0.0.1:$WEB_PORT behind Caddy; robot.json in $CONF_DIR)"
+fi
+
 cat <<EOF
 
 Done.
@@ -702,6 +941,7 @@ Done.
   node_exporter     http://127.0.0.1:$NODE_EXPORTER_PORT/metrics
   Alertmanager      http://127.0.0.1:$ALERTMANAGER_PORT (delivery: $AM_DIR/alertmanager.yml)
   vmalert           http://127.0.0.1:$VMALERT_PORT ($VMALERT_STATE; also vmui's Alerts tab)
+  Web site          $WEB_STATE
 
   systemctl status nats-server victoriametrics node_exporter alertmanager vmalert gorai-pool
   journalctl -u gorai-pool -f

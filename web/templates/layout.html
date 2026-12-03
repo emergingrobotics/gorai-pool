@@ -1,0 +1,56 @@
+{{define "top"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf" content="{{.CSRF}}">
+<meta name="page" content="{{.Page}}">
+<title>Pool{{if eq .Page "settings"}} · Settings{{end}}</title>
+<link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="/"><img src="/static/icon.svg" alt="" width="24" height="24"> Pool</a>
+  {{if .User}}
+  <nav>
+    <a href="/" {{if eq .Page "pool"}}aria-current="page"{{end}}>Pool</a>
+    <a href="/settings" {{if eq .Page "settings"}}aria-current="page"{{end}}>Settings</a>
+    <a href="/logout" class="muted" title="{{.User}}">Log out</a>
+  </nav>
+  {{end}}
+</header>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<div id="confirm" class="confirm" hidden>
+  <p id="confirm-text"></p>
+  <div class="row"><button id="confirm-yes" class="primary">Restart and apply</button><button id="confirm-no">Cancel</button></div>
+</div>
+<main>
+{{end}}
+
+{{define "bottom"}}
+</main>
+<footer class="muted">{{if .User}}Logged in as {{.User}}{{end}}</footer>
+<script src="/static/app.js"></script>
+</body>
+</html>
+{{end}}
+
+{{define "windows"}}
+<div class="windows" data-setting="{{.Key}}" data-value="{{.ValueJSON}}">
+  <div class="rows"></div>
+  <button type="button" class="add">+ Add a window</button>
+</div>
+{{end}}
+
+{{define "input"}}
+{{if eq .Type "bool"}}
+  <label class="switch"><input type="checkbox" data-setting="{{.Key}}" {{if .Value}}checked{{end}}><span></span></label>
+{{else if eq .Type "windows"}}
+  {{template "windows" .}}
+{{else if or (eq .Type "number") (eq .Type "int") (eq .Type "tempF") (eq .Type "tempC")}}
+  <span class="num"><input type="number" inputmode="decimal" data-setting="{{.Key}}" value="{{.Value}}" min="{{.InMin}}" max="{{.InMax}}" step="{{.InStep}}"> {{.Unit}}</span>
+{{else}}
+  <input type="text" data-setting="{{.Key}}" value="{{.Value}}" spellcheck="false" autocapitalize="off">
+{{end}}
+{{end}}

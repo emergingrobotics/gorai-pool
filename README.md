@@ -101,6 +101,24 @@ instance installs whatever is in S3, so publish with `make aws-publish`, not
 `make deploy`, for er-pool. Only one robot may drive the pump: `make aws-start` only
 while nano1's `gorai-pool` is stopped and disabled.
 
+### Control web site
+
+`https://pool.emergingrobotics.ai` (Cognito login, `pool` group): the pool's state, robot
+on/off, swimming temperature and windows, every other setting, and every earlier
+`robot.json` with Restore. It runs on er-pool next to the robot; `make aws-publish
+aws-install` ships and updates it. See [web/README.md](web/README.md) and
+[web/VISION.md](web/VISION.md).
+
+With the site installed, `robot.json` on the host lives in `/opt/gorai-pool/conf/` and a
+deploy **merges** the release's `robot.json` with the settings people changed on the site
+(`pool-web render`) instead of overwriting them; every replaced version is kept.
+
+```bash
+make aws-web-cognito      # once: Cognito group + app client, site settings into SSM
+make aws-ports            # what listens on er-pool, what the security group lets in
+make web-run HOST=172.23.23.249   # local read-only preview against er-pool's data
+```
+
 ## Local testing (Docker)
 
 Docker is only for trying things on a dev machine; never run it on the pool host as well,

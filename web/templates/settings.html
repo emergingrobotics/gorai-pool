@@ -1,0 +1,31 @@
+{{define "settings.html"}}{{template "top" .}}
+<h1>Settings</h1>
+<p class="muted small">Each change is checked by the robot first. <span class="pill live">live</span> applies at once;
+<span class="pill restart">restart</span> restarts the robot to apply it. Every change keeps the previous settings in
+History, so it can be undone.</p>
+
+{{$all := .Settings}}
+{{range $g := .Groups}}
+<section class="card">
+  <h2>{{$g}}</h2>
+  {{range $all}}{{if eq .Group $g}}
+  <div class="setting">
+    <div class="label">
+      <label>{{.Label}}</label>
+      {{if .IsLive}}<span class="pill live">live</span>{{else}}<span class="pill restart">restart</span>{{end}}
+      {{if .Help}}<p class="small muted">{{.Help}}</p>{{end}}
+      <p class="small muted key">{{range $i, $p := .Paths}}{{if $i}}, {{end}}{{$p}}{{end}}</p>
+    </div>
+    <div class="control">{{template "input" .}}</div>
+  </div>
+  {{end}}{{end}}
+</section>
+{{end}}
+
+<section class="card">
+  <h2>History</h2>
+  <p class="small muted">Every earlier robot.json, newest first, with what differs from the settings in use. Restoring
+  one puts its settings back (and is itself kept, so it can be undone).</p>
+  <div id="versions"><p class="muted">Loading…</p></div>
+</section>
+{{template "bottom" .}}{{end}}
