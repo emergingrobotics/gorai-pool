@@ -93,7 +93,7 @@ switch needs, more flow mostly lowers ΔT. Observed (2026-11-27/28):
 
 | Program | Speed | Flow | Pump power |
 |---|---|---|---|
-| `Gorai` | 19% | 20 gpm | ~50 W (marginal for the heat pump's flow switch) |
+| `Gorai` | 32.5% | 30 gpm | ~110 W (was 19%/20 gpm until 2026-12-06: too little for the heat pump's flow switch, samples timed out) |
 | `Afternoon20` | 32.5% | 30 gpm | ~110 W |
 | `External 1` | 40% | 35.3 gpm | ~160 W |
 | Priming | 97–100% | 66–72 gpm | ~1,050 W |
