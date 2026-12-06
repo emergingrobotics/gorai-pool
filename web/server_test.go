@@ -68,6 +68,7 @@ type site struct {
 	srv   *httptest.Server
 	robot *fakeRobot
 	store *Store
+	app   *Server
 	c     *http.Client
 	csrf  string
 }
@@ -95,7 +96,7 @@ func newSite(t *testing.T) *site {
 	t.Cleanup(ts.Close)
 	cfg.BaseURL = ts.URL
 	jar, _ := cookiejar.New(nil)
-	return &site{t: t, srv: ts, robot: robot, store: st, c: &http.Client{Jar: jar}}
+	return &site{t: t, srv: ts, robot: robot, store: st, app: srv, c: &http.Client{Jar: jar}}
 }
 
 func (s *site) get(path string) (int, string) {

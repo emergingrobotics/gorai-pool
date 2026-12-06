@@ -715,6 +715,8 @@ StartLimitIntervalSec=0
 Type=simple
 User=$WEB_USER
 Group=$WEB_USER
+# Reads the robot's log for the Admin page (journalctl -u gorai-pool).
+SupplementaryGroups=systemd-journal
 EnvironmentFile=$WEB_ENV_FILE
 Environment=POOL_WEB_LISTEN=127.0.0.1:$WEB_PORT
 Environment=POOL_WEB_ROBOT_DIR=$CONF_DIR

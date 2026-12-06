@@ -17,6 +17,12 @@ Cognito user pool.
   windows**, **sample now**.
 - **Settings** (`/settings`): every other managed setting, each marked *live* or *restart*,
   and **History**: every earlier `robot.json`, what differs from now, **Restore**.
+- **Admin** (`/admin`): the robot's service state (running since, pid, automatic restarts;
+  `GET /api/service`), **Restart robot** (asks first; recorded with who asked;
+  `POST /api/restart`), and the **robot log**: the last 100–2000 lines of
+  `journalctl -u gorai-pool`, then following every 5 s, filtered by level and text
+  (`GET /api/logs?lines=300`, `?after=<cursor>`). Components' lines are labelled by name
+  (`pool-pump`, `heat-pump`); fields named like secrets are blanked (the robot logs none).
 
 Not logged in, `/` is a login button and nothing else.
 
@@ -86,6 +92,8 @@ pool-web versions        # on the host: the kept versions and what each changed
 | `POOL_WEB_LISTEN` | `127.0.0.1:8090` |
 | `POOL_WEB_ROBOT_DIR`, `POOL_WEB_ROBOT_BIN` | `/opt/gorai-pool/conf`, `/opt/gorai-pool/gorai-pool` |
 | `NATS_URL`, `VM_URL`, `VMALERT_URL` | the local bus, VictoriaMetrics, vmalert |
+| `POOL_WEB_LOG_CMD` | `journalctl -u gorai-pool.service -o json --no-pager` (`none`: no log) |
+| `POOL_WEB_SERVICE_CMD` | `systemctl show gorai-pool.service --timestamp=unix -p …` (`none`: not shown) |
 | `POOL_WEB_DEV_USER`, `POOL_WEB_READONLY` | local preview only (below) |
 
 `make aws-web-cognito` creates the Cognito group and app client and writes the `POOL_WEB_*`
@@ -104,7 +112,9 @@ Cognito user pool first.
   included (a POST); `/login` and `/callback` are rate-limited per client. Strict CSP: no
   inline script or style.
 - The site runs as `gorai-web` (`NoNewPrivileges`, `ProtectSystem=strict`, writes only
-  `conf/`), may restart only `gorai-pool.service` (polkit), and talks to NATS,
+  `conf/`), may restart only `gorai-pool.service` (polkit), reads the journal for the Admin
+  page (`SupplementaryGroups=systemd-journal`: that is every unit's log, though the page asks
+  only for `gorai-pool`'s, and only a journald cursor from the request reaches `journalctl`), and talks to NATS,
   VictoriaMetrics and vmalert on localhost. Caddy is the only thing the internet reaches
   (security group: TCP 80/443; UDP 9993 for ZeroTier).
 - What remains: whoever takes over the pool-web process can write `robot.json`, and the
@@ -122,4 +132,5 @@ make web-test                       # gofmt, vet, tests (part of make check)
 
 The preview logs in as a dev user without Cognito (refused unless the base URL is
 `http://localhost` and it listens on 127.0.0.1), edits a temporary copy of `robot.json`,
-and restarts nothing.
+and restarts nothing. With `HOST`, the Admin page reads that host's log and service state
+over ssh.

@@ -48,6 +48,7 @@ AWS_SSM = POOL_AWS_PROFILE=$(POOL_AWS_PROFILE) POOL_AWS_REGION=$(POOL_AWS_REGION
 HOST ?=
 TUNNEL_NATS_PORT ?= 14222
 TUNNEL_VM_PORT   ?= 18428
+comma := ,
 TOOL_NATS = $(if $(HOST),nats://127.0.0.1:$(TUNNEL_NATS_PORT),nats://localhost:$(or $(call envrc,NATS_PORT),4222))
 TOOL_VM   = $(if $(HOST),http://127.0.0.1:$(TUNNEL_VM_PORT),http://localhost:$(or $(call envrc,VM_PORT),8428))
 VIA       = TUNNEL_NATS_PORT=$(TUNNEL_NATS_PORT) TUNNEL_VM_PORT=$(TUNNEL_VM_PORT) scripts/via-tunnel.sh "$(HOST)"
@@ -283,7 +284,9 @@ web-run: ## Web site: run it locally on http://localhost:8099 as a dev user (HOS
 	@d=$$(mktemp -d); cp $(ROBOT_CONFIG) "$$d/robot.json"; echo "robot.json copy in $$d"; \
 	$(VIA) env -C web GOWORK=off POOL_WEB_BASE_URL=http://localhost:8099 POOL_WEB_LISTEN=127.0.0.1:8099 POOL_WEB_DEV_USER=dev@localhost \
 		NATS_URL=$(TOOL_NATS) VM_URL=$(TOOL_VM) VMALERT_URL=none \
-		POOL_WEB_READONLY=$(if $(WEB_LIVE),,1) POOL_WEB_ROBOT_DIR="$$d" POOL_WEB_ROBOT_BIN=none POOL_WEB_RESTART_CMD=true go run .
+		POOL_WEB_READONLY=$(if $(WEB_LIVE),,1) POOL_WEB_ROBOT_DIR="$$d" POOL_WEB_ROBOT_BIN=none POOL_WEB_RESTART_CMD=true \
+		POOL_WEB_LOG_CMD="$(if $(HOST),ssh $(HOST) journalctl -u gorai-pool.service -o json --no-pager,none)" \
+		POOL_WEB_SERVICE_CMD="$(if $(HOST),ssh $(HOST) systemctl show gorai-pool.service --timestamp=unix -p ActiveState$(comma)SubState$(comma)NRestarts$(comma)MainPID$(comma)ActiveEnterTimestamp,none)" go run .
 
 clean: ## Remove build output
 	rm -rf bin/

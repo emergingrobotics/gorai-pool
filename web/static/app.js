@@ -20,10 +20,11 @@ function toast(msg, isError) {
 }
 
 // confirmRestart shows the restart warning; resolves true on "Restart and apply".
-function confirmRestart(message) {
+function confirmRestart(message, action) {
   return new Promise((resolve) => {
     const box = $("#confirm");
     $("#confirm-text").textContent = message;
+    $("#confirm-yes").textContent = action || "Restart and apply";
     box.hidden = false;
     const done = (ok) => {
       box.hidden = true;
@@ -55,7 +56,7 @@ async function post(url, body) {
       return null;
     }
     if (res.status === 409 && data.status === "confirm") {
-      if (!(await confirmRestart(data.message))) {
+      if (!(await confirmRestart(data.message, data.action))) {
         toast("Not changed");
         return null;
       }
@@ -709,3 +710,164 @@ async function loadVersions() {
 }
 
 if (page === "settings") loadVersions();
+
+// ---- Admin: the robot's service state, log and restart ----------------------------
+//
+// The log loads the newest N lines, then follows (every 5 s, the lines after the
+// last one seen) while "Follow" is on and the page is visible. Level and text
+// filters work on what is loaded. Log text is only ever set as textContent.
+
+const LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
+let logEntries = [];
+let logCursor = "";
+let logTZ;
+let logBusy = false;
+const LOG_KEEP = 4000;
+
+function logTime(ms) {
+  const d = new Date(ms);
+  const opts = { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" };
+  if (logTZ) opts.timeZone = logTZ;
+  let t;
+  try { t = new Intl.DateTimeFormat(undefined, opts).format(d); } catch (e) { t = d.toLocaleTimeString(); }
+  const day = (x) => { try { return new Intl.DateTimeFormat("en-CA", logTZ ? { timeZone: logTZ } : {}).format(x); } catch (e) { return x.toDateString(); } };
+  if (day(d) !== day(new Date())) {
+    const o = { month: "short", day: "numeric" };
+    if (logTZ) o.timeZone = logTZ;
+    try { t = new Intl.DateTimeFormat(undefined, o).format(d) + " " + t; } catch (e) { /* keep the time */ }
+  }
+  return t;
+}
+
+function fieldText(v) {
+  return typeof v === "string" ? v : JSON.stringify(v);
+}
+
+function logMatches(e, minLevel, needle) {
+  if ((LEVELS[e.level] ?? 1) < minLevel) return false;
+  if (!needle) return true;
+  const hay = [e.msg, e.service || "", e.level, ...Object.entries(e.fields || {}).map(([k, v]) => k + "=" + fieldText(v))].join(" ").toLowerCase();
+  return hay.includes(needle);
+}
+
+function logRender() {
+  const box = $("#log");
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+  const minLevel = LEVELS[$("#log-level").value] ?? 1;
+  const needle = $("#log-filter").value.trim().toLowerCase();
+  const frag = document.createDocumentFragment();
+  let shown = 0;
+  for (const e of logEntries) {
+    if (!logMatches(e, minLevel, needle)) continue;
+    shown++;
+    const row = document.createElement("div");
+    row.className = "ll lv-" + (e.level in LEVELS ? e.level : "info");
+    const add = (cls, text) => {
+      const el = document.createElement("span");
+      el.className = cls;
+      el.textContent = text;
+      row.appendChild(el);
+    };
+    add("lt", logTime(e.ts));
+    add("lvl", e.level.toUpperCase());
+    if (e.service) add("svc", e.service);
+    add("msg", e.msg);
+    const f = Object.entries(e.fields || {});
+    if (f.length) add("kv", f.map(([k, v]) => k + "=" + fieldText(v)).join("  "));
+    frag.appendChild(row);
+  }
+  box.replaceChildren(frag);
+  if (!shown) {
+    const p = document.createElement("p");
+    p.className = "muted small";
+    p.textContent = logEntries.length ? "No lines match." : "No log lines.";
+    box.appendChild(p);
+  }
+  $("#log-note").textContent = `${shown} of ${logEntries.length} lines` + ($("#log-follow").checked ? " · following" : "");
+  if (atBottom || box.dataset.fresh) {
+    box.scrollTop = box.scrollHeight;
+    delete box.dataset.fresh;
+  }
+}
+
+async function logLoad(follow) {
+  if (logBusy) return;
+  if (follow && !logCursor) return;
+  logBusy = true;
+  try {
+    const url = follow ? "/api/logs?after=" + encodeURIComponent(logCursor) : "/api/logs?lines=" + $("#log-lines").value;
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    const d = await res.json();
+    if (d.status !== "ok") {
+      $("#log-note").textContent = d.error || "The log is not available";
+      return;
+    }
+    if (d.timezone) logTZ = d.timezone;
+    if (follow) {
+      if (!d.entries.length) return;
+      logEntries = logEntries.concat(d.entries).slice(-LOG_KEEP);
+    } else {
+      logEntries = d.entries;
+      $("#log").dataset.fresh = "1";
+    }
+    if (logEntries.length) logCursor = logEntries[logEntries.length - 1].cursor;
+    logRender();
+  } catch (e) {
+    $("#log-note").textContent = "Could not reach the site: " + e.message;
+  } finally {
+    logBusy = false;
+  }
+}
+
+async function serviceLoad() {
+  const el = $("#svc-state");
+  try {
+    const res = await fetch("/api/service", { credentials: "same-origin" });
+    if (res.status === 401) { location.reload(); return; }
+    const d = await res.json();
+    if (d.status !== "ok") { el.textContent = d.error || "Unknown"; el.className = "small bad"; return; }
+    if (!d.known) { el.textContent = "Not available in this preview"; el.className = "small muted"; return; }
+    const words = { active: "Running", activating: "Starting", deactivating: "Stopping", reloading: "Reloading", inactive: "Stopped", failed: "Failed" };
+    let t = words[d.active] || d.active;
+    if (d.sub && d.sub !== "running" && d.sub !== d.active) t += ` (${d.sub})`;
+    if (d.since && d.active === "active") t += " since " + logTime(d.since * 1000);
+    if (d.pid) t += ` · pid ${d.pid}`;
+    if (d.restarts) t += ` · ${d.restarts} automatic restart${d.restarts === 1 ? "" : "s"}`;
+    el.textContent = t;
+    el.className = "small " + (d.active === "active" ? "good" : d.active === "failed" || d.active === "inactive" ? "bad" : "warn");
+  } catch (e) {
+    el.textContent = "Could not reach the site";
+    el.className = "small bad";
+  }
+}
+
+if (page === "admin") {
+  for (const id of ["log-level", "log-filter"]) $("#" + id).addEventListener("input", logRender);
+  $("#log-lines").addEventListener("change", () => logLoad(false));
+  $("#log-follow").addEventListener("change", logRender);
+  $("#log-more").addEventListener("click", () => {
+    const box = $("#log");
+    box.classList.toggle("wrap");
+    $("#log-more").textContent = box.classList.contains("wrap") ? "Less detail" : "Show detail";
+  });
+  $("#restart-robot").addEventListener("click", async () => {
+    const b = $("#restart-robot");
+    b.disabled = true;
+    const r = await post("/api/restart", {});
+    b.disabled = false;
+    if (r) {
+      // Watch it go down and come back.
+      for (const ms of [1000, 3000, 6000, 10000, 20000, 40000]) setTimeout(serviceLoad, ms);
+    }
+  });
+  // Phones: wrap long lines rather than scroll sideways.
+  if (window.matchMedia("(max-width: 600px)").matches) {
+    $("#log").classList.add("wrap");
+    $("#log-more").textContent = "Less detail";
+  }
+  serviceLoad();
+  logLoad(false);
+  setInterval(() => { if (!document.hidden) serviceLoad(); }, 15000);
+  setInterval(() => { if (!document.hidden && $("#log-follow").checked) logLoad(true); }, 5000);
+}

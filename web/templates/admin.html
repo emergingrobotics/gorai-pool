@@ -1,0 +1,42 @@
+{{define "admin.html"}}{{template "top" .}}
+<h1>Admin</h1>
+
+<section class="card">
+  <div class="row between">
+    <div>
+      <h2>Robot service</h2>
+      <p class="small" id="svc-state">Loading…</p>
+    </div>
+    <button type="button" id="restart-robot">Restart robot</button>
+  </div>
+  <p class="small muted">Restarting takes a startup sample (the pump runs about 5 minutes); a heating run in progress
+  carries on. Restarts are recorded with who asked.</p>
+</section>
+
+<section class="card log-card">
+  <div class="row between wrap log-head">
+    <h2>Robot log</h2>
+    <div class="row wrap log-tools">
+      <select id="log-level" aria-label="Show">
+        <option value="debug">Everything</option>
+        <option value="info" selected>Info and up</option>
+        <option value="warn">Warnings and errors</option>
+        <option value="error">Errors only</option>
+      </select>
+      <select id="log-lines" aria-label="How far back">
+        <option value="100">Last 100</option>
+        <option value="300" selected>Last 300</option>
+        <option value="1000">Last 1000</option>
+        <option value="2000">Last 2000</option>
+      </select>
+      <input type="search" id="log-filter" placeholder="Filter" aria-label="Filter the log" spellcheck="false" autocapitalize="off">
+      <label class="small follow"><input type="checkbox" id="log-follow" checked> Follow</label>
+    </div>
+  </div>
+  <div id="log" class="log" role="log" aria-live="off" tabindex="0"></div>
+  <div class="row between small muted">
+    <span id="log-note"></span>
+    <button type="button" class="link" id="log-more">Show detail</button>
+  </div>
+</section>
+{{template "bottom" .}}{{end}}

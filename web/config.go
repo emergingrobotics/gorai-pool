@@ -24,6 +24,8 @@ type Config struct {
 	RobotDir     string // POOL_WEB_ROBOT_DIR, default /opt/gorai-pool/conf (robot.json and its versions)
 	RobotBin     string // POOL_WEB_ROBOT_BIN, default /opt/gorai-pool/gorai-pool ("none" = skip checks: previews)
 	RestartCmd   string // POOL_WEB_RESTART_CMD, default "systemctl --no-block restart gorai-pool.service"
+	LogCmd       string // POOL_WEB_LOG_CMD, the robot's log as journal JSON ("none": no log)
+	ServiceCmd   string // POOL_WEB_SERVICE_CMD, the robot's systemd state ("none": not shown)
 	ReadOnly     bool   // POOL_WEB_READONLY=1: a preview that changes nothing
 }
 
@@ -48,7 +50,15 @@ func loadConfig() (*Config, error) {
 		VMAlertURL:   strings.TrimSuffix(env("VMALERT_URL", "http://127.0.0.1:8880"), "/"),
 		RobotDir:     env("POOL_WEB_ROBOT_DIR", "/opt/gorai-pool/conf"),
 		RestartCmd:   env("POOL_WEB_RESTART_CMD", "systemctl --no-block restart gorai-pool.service"),
-		ReadOnly:     env("POOL_WEB_READONLY", "") == "1",
+		LogCmd:       env("POOL_WEB_LOG_CMD", "journalctl -u gorai-pool.service -o json --no-pager"),
+		ServiceCmd: env("POOL_WEB_SERVICE_CMD",
+			"systemctl show gorai-pool.service --timestamp=unix -p ActiveState,SubState,NRestarts,MainPID,ActiveEnterTimestamp"),
+		ReadOnly: env("POOL_WEB_READONLY", "") == "1",
+	}
+	for _, p := range []*string{&c.LogCmd, &c.ServiceCmd} {
+		if *p == "none" {
+			*p = ""
+		}
 	}
 	c.RobotBin = env("POOL_WEB_ROBOT_BIN", "/opt/gorai-pool/gorai-pool")
 	if c.RobotBin == "none" {

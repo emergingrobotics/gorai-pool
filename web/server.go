@@ -26,14 +26,15 @@ var staticFS embed.FS
 
 // Server is the web site.
 type Server struct {
-	cfg    *Config
-	auth   *Auth
-	store  *Store
-	robot  Robot
-	log    *slog.Logger
-	pages  *template.Template
-	now    func() time.Time
-	runCmd func(ctx context.Context, argv []string) ([]byte, error)
+	cfg     *Config
+	auth    *Auth
+	store   *Store
+	robot   Robot
+	log     *slog.Logger
+	pages   *template.Template
+	now     func() time.Time
+	runCmd  func(ctx context.Context, argv []string) ([]byte, error) // output and errors together
+	readCmd func(ctx context.Context, argv []string) ([]byte, error) // standard output only
 
 	charts     chartCache
 	started    time.Time // when the site started: the robot's state takes up to a minute to arrive
@@ -56,7 +57,7 @@ func newServer(cfg *Config, auth *Auth, store *Store, robot Robot, log *slog.Log
 	return &Server{cfg: cfg, auth: auth, store: store, robot: robot, log: log, pages: pages, now: time.Now, started: time.Now(),
 		runCmd: func(ctx context.Context, argv []string) ([]byte, error) {
 			return exec.CommandContext(ctx, argv[0], argv[1:]...).CombinedOutput()
-		}}, nil
+		}, readCmd: defaultReadCmd}, nil
 }
 
 func (s *Server) routes() http.Handler {
@@ -69,9 +70,13 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /logout", s.logout)
 	mux.HandleFunc("GET /{$}", s.page("pool"))
 	mux.HandleFunc("GET /settings", s.page("settings"))
+	mux.HandleFunc("GET /admin", s.page("admin"))
 	mux.HandleFunc("GET /api/status", s.api(s.handleStatus))
 	mux.HandleFunc("GET /api/versions", s.api(s.handleVersions))
 	mux.HandleFunc("GET /api/history", s.api(s.handleHistory))
+	mux.HandleFunc("GET /api/logs", s.api(s.handleLogs))
+	mux.HandleFunc("GET /api/service", s.api(s.handleService))
+	mux.HandleFunc("POST /api/restart", s.change(s.handleRestart))
 	mux.HandleFunc("POST /api/setting", s.change(s.handleSetting))
 	mux.HandleFunc("POST /api/today", s.change(s.handleToday))
 	mux.HandleFunc("POST /api/preheat-today", s.change(s.handlePreheatToday))

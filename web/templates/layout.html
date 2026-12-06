@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf" content="{{.CSRF}}">
 <meta name="page" content="{{.Page}}">
-<title>Pool{{if eq .Page "settings"}} · Settings{{end}}</title>
+<title>Pool{{if eq .Page "settings"}} · Settings{{else if eq .Page "admin"}} · Admin{{end}}</title>
 <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/static/app.css">
 </head>
@@ -16,6 +16,7 @@
   <nav>
     <a href="/" {{if eq .Page "pool"}}aria-current="page"{{end}}>Pool</a>
     <a href="/settings" {{if eq .Page "settings"}}aria-current="page"{{end}}>Settings</a>
+    <a href="/admin" {{if eq .Page "admin"}}aria-current="page"{{end}}>Admin</a>
     <form method="post" action="/logout" class="logout"><input type="hidden" name="csrf" value="{{.CSRF}}"><button type="submit" class="link muted" title="{{.User}}">Log out</button></form>
   </nav>
   {{end}}
