@@ -36,7 +36,23 @@ POOL_AWS_REGION     ?= $(or $(call envrc,POOL_AWS_REGION),us-west-2)
 POOL_RELEASE_BUCKET ?= $(call envrc,POOL_RELEASE_BUCKET)
 POOL_ENV_PARAMETER  ?= $(or $(call envrc,POOL_ENV_PARAMETER),/er/pool/gorai-pool-env)
 POOL_INSTANCE_NAME  ?= er-pool
-AWS_POOL = aws --profile $(POOL_AWS_PROFILE) --region $(POOL_AWS_REGION)
+AWS_POOL = aws $(AWS_PROFILE_ARG) --region $(POOL_AWS_REGION)
+
+# The AWS key is sops-encrypted and unlocked by the YubiKey (~/.secrets/aws.env).
+# The aws-* goals re-run themselves under withaws, so one PIN + touch covers every
+# aws call of the command instead of one per call (credential_process). Under
+# withaws --profile is dropped: with it the CLI ignores the key in the
+# environment and asks the YubiKey again. _WITHAWS stops the re-run from looping
+# on a host without aws.env (it then falls back to the profile).
+WITHAWS         := $(if $(AWS_ACCESS_KEY_ID)$(_WITHAWS),,$(shell command -v withaws 2>/dev/null))
+AWS_GOALS       := $(filter aws-%,$(MAKECMDGOALS))
+AWS_PROFILE_ARG  = $(if $(AWS_ACCESS_KEY_ID),,--profile $(POOL_AWS_PROFILE))
+
+# GitHub: the token is sops-encrypted too (~/.secrets/gh.env). Targets that talk
+# to GitHub re-run under withgh: gh gets the token and git reaches github.com
+# over HTTPS with it, so the whole target costs one PIN + touch instead of an
+# SSH touch per git connection.
+WITHGH := $(if $(_WITHGH),,$(shell command -v withgh 2>/dev/null))
 # er-gorai-pool-<account> unless POOL_RELEASE_BUCKET is set (terraform output pool_release_bucket).
 POOL_BUCKET = $(or $(POOL_RELEASE_BUCKET),er-gorai-pool-$$($(AWS_POOL) sts get-caller-identity --query Account --output text))
 AWS_SSM = POOL_AWS_PROFILE=$(POOL_AWS_PROFILE) POOL_AWS_REGION=$(POOL_AWS_REGION) POOL_INSTANCE_NAME=$(POOL_INSTANCE_NAME) scripts/aws-ssm.sh
@@ -46,6 +62,15 @@ AWS_SSM = POOL_AWS_PROFILE=$(POOL_AWS_PROFILE) POOL_AWS_REGION=$(POOL_AWS_REGION
 # .envrc). The pool host's NATS and VictoriaMetrics listen on its 127.0.0.1 only,
 # so with HOST the tools go through an ssh tunnel (scripts/via-tunnel.sh).
 HOST ?=
+
+# One ssh connection per host, shared by every ssh/scp (and the tunnel) and kept
+# 10 minutes after the last one: a YubiKey (PIN, touch) is asked once, not for
+# every command. `make ssh-close HOST=...` drops it.
+SSH_MUX := -o ControlMaster=auto -o ControlPath=$(HOME)/.ssh/gorai-pool-%C -o ControlPersist=10m
+export SSH_MUX
+SSH := ssh $(SSH_MUX)
+SCP := scp $(SSH_MUX)
+
 TUNNEL_NATS_PORT ?= 14222
 TUNNEL_VM_PORT   ?= 18428
 comma := ,
@@ -60,7 +85,7 @@ COMPOSE := docker compose --env-file .envrc
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs uninstall-services alerts-check aws-env aws-publish aws-install aws-start aws-stop aws-status aws-alerts aws-test-alert aws-web-cognito aws-ports web-test web-run tunnel clean
+.PHONY: help build build-cross build-arm64 run test test-race check stack-up stack-down stack-logs stack-status sample-now swim-today watch nats-up nats-down vm-up vm-down vm-logs deploy install-services host-status host-logs ssh-close uninstall-services alerts-check aws-env aws-publish aws-install aws-start aws-stop aws-status aws-alerts aws-test-alert aws-web-cognito aws-ports web-test web-run tunnel release _withaws clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
@@ -144,10 +169,10 @@ vm-logs: ## Local test: follow the VictoriaMetrics container logs
 
 deploy: build-cross ## Update the robot on GORAI_POOL_HOST (binary + robot.json, merged with the web site's settings; validated, then restarted)
 	$(REQUIRE_HOST)
-	@ssh $(GORAI_POOL_HOST) 'test -w $(ROBOT_DIR) && systemctl cat gorai-pool.service >/dev/null 2>&1' || { echo "gorai-pool is not installed on $(GORAI_POOL_HOST): make install-services first"; exit 1; }
-	scp -q $(CROSS_BINARY) $(GORAI_POOL_HOST):$(ROBOT_DIR)/gorai-pool.new
-	scp -q $(ROBOT_CONFIG) $(GORAI_POOL_HOST):$(ROBOT_DIR)/robot.new.json
-	ssh $(GORAI_POOL_HOST) 'set -e; cd $(ROBOT_DIR); chmod 0755 gorai-pool.new; \
+	@$(SSH) $(GORAI_POOL_HOST) 'test -w $(ROBOT_DIR) && systemctl cat gorai-pool.service >/dev/null 2>&1' || { echo "gorai-pool is not installed on $(GORAI_POOL_HOST): make install-services first"; exit 1; }
+	$(SCP) -q $(CROSS_BINARY) $(GORAI_POOL_HOST):$(ROBOT_DIR)/gorai-pool.new
+	$(SCP) -q $(ROBOT_CONFIG) $(GORAI_POOL_HOST):$(ROBOT_DIR)/robot.new.json
+	$(SSH) $(GORAI_POOL_HOST) 'set -e; cd $(ROBOT_DIR); chmod 0755 gorai-pool.new; \
 		fail() { rm -f gorai-pool.new robot.new.json; exit 1; }; \
 		./gorai-pool.new validate robot.new.json >/dev/null || { ./gorai-pool.new validate robot.new.json; fail; }; \
 		./gorai-pool.new check-config robot.new.json >/dev/null || { ./gorai-pool.new check-config robot.new.json; fail; }; \
@@ -165,20 +190,23 @@ deploy: build-cross ## Update the robot on GORAI_POOL_HOST (binary + robot.json,
 install-services: build-cross ## Install NATS + VictoriaMetrics + robot as systemd services on GORAI_POOL_HOST (sudo there)
 	$(REQUIRE_HOST)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
-	@stage=$$(ssh $(GORAI_POOL_HOST) 'umask 077; mktemp -d /tmp/gorai-pool-install.XXXXXX') && \
-	trap "ssh $(GORAI_POOL_HOST) 'rm -rf $$stage'" EXIT && \
-	scp -q scripts/install-services.sh $(CROSS_BINARY) $(ROBOT_CONFIG) alerts.yml .envrc $(GORAI_POOL_HOST):$$stage/ && \
-	ssh -t $(GORAI_POOL_HOST) "sudo env DATA_DIR=$(GORAI_POOL_DATA_DIR) $(INSTALL_ENV) \
+	@stage=$$($(SSH) $(GORAI_POOL_HOST) 'umask 077; mktemp -d /tmp/gorai-pool-install.XXXXXX') && \
+	trap "$(SSH) $(GORAI_POOL_HOST) 'rm -rf $$stage'" EXIT && \
+	$(SCP) -q scripts/install-services.sh $(CROSS_BINARY) $(ROBOT_CONFIG) alerts.yml .envrc $(GORAI_POOL_HOST):$$stage/ && \
+	$(SSH) -t $(GORAI_POOL_HOST) "sudo env DATA_DIR=$(GORAI_POOL_DATA_DIR) $(INSTALL_ENV) \
 		ROBOT_BIN=$$stage/$(notdir $(CROSS_BINARY)) ROBOT_CONFIG=$$stage/$(notdir $(ROBOT_CONFIG)) ROBOT_ENV=$$stage/.envrc \
 		bash $$stage/install-services.sh"
 
 host-status: ## Show the systemd stack on GORAI_POOL_HOST
 	$(REQUIRE_HOST)
-	@ssh $(GORAI_POOL_HOST) 'for u in gorai-pool nats-server victoriametrics node_exporter vmalert alertmanager; do printf "%-16s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done'
+	@$(SSH) $(GORAI_POOL_HOST) 'for u in gorai-pool nats-server victoriametrics node_exporter vmalert alertmanager; do printf "%-16s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done'
+
+ssh-close: ## Close the shared ssh connection to HOST (or GORAI_POOL_HOST)
+	-$(SSH) -O exit $(or $(HOST),$(GORAI_POOL_HOST))
 
 host-logs: ## Follow the robot's journal on GORAI_POOL_HOST
 	$(REQUIRE_HOST)
-	ssh -t $(GORAI_POOL_HOST) 'journalctl -u gorai-pool -f -n 100'
+	$(SSH) -t $(GORAI_POOL_HOST) 'journalctl -u gorai-pool -f -n 100'
 
 # Never defaults to GORAI_POOL_HOST (the live robot): name the host explicitly.
 # The data archive is copied to ~ here and also left in ~ on that host.
@@ -187,12 +215,18 @@ UNINSTALL_DATA_DIR ?= $(GORAI_POOL_DATA_DIR)
 uninstall-services: ## Remove the whole stack + data from UNINSTALL_HOST=<host> (sudo there; data archived to ~ first)
 	@test -n "$(UNINSTALL_HOST)" || { echo "name the host: make uninstall-services UNINSTALL_HOST=nano1"; exit 1; }
 	@a=gorai-pool-data-$(UNINSTALL_HOST)-$$(date +%Y%m%d-%H%M).tar.gz; \
-	scp -q scripts/uninstall-services.sh $(UNINSTALL_HOST):/tmp/gorai-pool-uninstall.sh && \
-	ssh -t $(UNINSTALL_HOST) "sudo env DATA_DIR=$(UNINSTALL_DATA_DIR) ARCHIVE=\$$HOME/$$a bash /tmp/gorai-pool-uninstall.sh" && \
-	if ssh $(UNINSTALL_HOST) "test -f $$a"; then \
-		scp -q $(UNINSTALL_HOST):$$a "$$HOME/$$a" && echo "data archive: $$HOME/$$a (also ~/$$a on $(UNINSTALL_HOST))"; \
+	$(SCP) -q scripts/uninstall-services.sh $(UNINSTALL_HOST):/tmp/gorai-pool-uninstall.sh && \
+	$(SSH) -t $(UNINSTALL_HOST) "sudo env DATA_DIR=$(UNINSTALL_DATA_DIR) ARCHIVE=\$$HOME/$$a bash /tmp/gorai-pool-uninstall.sh" && \
+	if $(SSH) $(UNINSTALL_HOST) "test -f $$a"; then \
+		$(SCP) -q $(UNINSTALL_HOST):$$a "$$HOME/$$a" && echo "data archive: $$HOME/$$a (also ~/$$a on $(UNINSTALL_HOST))"; \
 	fi
 
+ifneq ($(and $(WITHAWS),$(AWS_GOALS)),)
+# Outer make: hand all the aws-* goals to one make under withaws (one PIN + touch).
+$(AWS_GOALS): _withaws ; @:
+_withaws:
+	@_WITHAWS=1 $(WITHAWS) $(MAKE) --no-print-directory $(AWS_GOALS)
+else
 aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins and ALERT_* delivery settings from .envrc in SSM (POOL_ENV_PARAMETER; keeps the web site's POOL_WEB_* lines)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
 	@f=$$(mktemp); trap 'rm -f "$$f"' EXIT; chmod 600 "$$f"; \
@@ -273,6 +307,32 @@ aws-alerts: ## AWS: list firing alerts and silences on er-pool (via SSM)
 aws-test-alert: ## AWS: send a test alert through er-pool's Alertmanager (resolves in 5m)
 	@$(AWS_SSM) 'amtool --alertmanager.url=http://127.0.0.1:9093 alert add TestAlert severity=warning host=$$(hostname) --annotation=summary="test alert from make aws-test-alert: delivery works" --end=$$(date -u -d +5min +%Y-%m-%dT%H:%M:%SZ)' \
 		'echo "sent; check your phone"'
+endif
+
+# Tags the committed HEAD of main and pushes branch + tag in one atomic push;
+# .github/workflows/release.yml then builds the .debs and the GitHub release.
+RELEASE_RE := ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$$
+release: ## GitHub: tag HEAD of main as V=vX.Y.Z, push branch + tag, watch the release build (one YubiKey PIN + touch)
+ifneq ($(WITHGH),)
+	@$(WITHGH) $(MAKE) --no-print-directory release
+else
+	@echo "$(V)" | grep -qE '$(RELEASE_RE)' || { echo "make release V=vX.Y.Z"; exit 1; }
+	@test "$$(git branch --show-current)" = main || { echo "release from main"; exit 1; }
+	@test -z "$$(git status --porcelain)" || { echo "uncommitted changes: commit first"; exit 1; }
+	@! git rev-parse -q --verify "refs/tags/$(V)" >/dev/null || { echo "tag $(V) already exists"; exit 1; }
+	git fetch -q origin main
+	@git merge-base --is-ancestor origin/main HEAD || { echo "HEAD is behind origin/main: pull first"; exit 1; }
+	git tag -a $(V) -m "gorai-pool $(V)"
+	git push --atomic origin HEAD:main $(V)
+	@command -v gh >/dev/null || { echo "pushed $(V); no gh here to watch the release build"; exit 0; }; \
+	sha=$$(git rev-parse HEAD); id=; \
+	for _ in $$(seq 30); do \
+		id=$$(gh run list --workflow release.yml --commit $$sha --limit 1 --json databaseId -q '.[0].databaseId'); \
+		[ -n "$$id" ] && break; sleep 2; \
+	done; \
+	[ -n "$$id" ] || { echo "pushed $(V); the release run has not appeared yet (gh run list --workflow release.yml)"; exit 0; }; \
+	gh run watch --exit-status "$$id"
+endif
 
 web-test: ## Web site: gofmt, vet and tests (its own module, ./web)
 	@test -z "$$(gofmt -l web)" || { gofmt -l web; echo "gofmt needed"; exit 1; }
@@ -285,8 +345,8 @@ web-run: ## Web site: run it locally on http://localhost:8099 as a dev user (HOS
 	$(VIA) env -C web GOWORK=off POOL_WEB_BASE_URL=http://localhost:8099 POOL_WEB_LISTEN=127.0.0.1:8099 POOL_WEB_DEV_USER=dev@localhost \
 		NATS_URL=$(TOOL_NATS) VM_URL=$(TOOL_VM) VMALERT_URL=none \
 		POOL_WEB_READONLY=$(if $(WEB_LIVE),,1) POOL_WEB_ROBOT_DIR="$$d" POOL_WEB_ROBOT_BIN=none POOL_WEB_RESTART_CMD=true \
-		POOL_WEB_LOG_CMD="$(if $(HOST),ssh $(HOST) journalctl -u gorai-pool.service -o json --no-pager,none)" \
-		POOL_WEB_SERVICE_CMD="$(if $(HOST),ssh $(HOST) systemctl show gorai-pool.service --timestamp=unix -p ActiveState$(comma)SubState$(comma)NRestarts$(comma)MainPID$(comma)ActiveEnterTimestamp,none)" go run .
+		POOL_WEB_LOG_CMD="$(if $(HOST),$(SSH) $(HOST) journalctl -u gorai-pool.service -o json --no-pager,none)" \
+		POOL_WEB_SERVICE_CMD="$(if $(HOST),$(SSH) $(HOST) systemctl show gorai-pool.service --timestamp=unix -p ActiveState$(comma)SubState$(comma)NRestarts$(comma)MainPID$(comma)ActiveEnterTimestamp,none)" go run .
 
 clean: ## Remove build output
 	rm -rf bin/

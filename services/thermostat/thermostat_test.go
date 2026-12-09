@@ -66,6 +66,10 @@ func newHarness(t *testing.T, conf map[string]any) *harness {
 	nc := natstest.StartJS(t)
 	c := map[string]any{"robot_id": "pool", "ptt_f": 88.0, "min_filter_hours": 0.0, "timezone": "America/Regina"}
 	for k, v := range conf {
+		if v == nil {
+			delete(c, k) // drop a default
+			continue
+		}
 		c[k] = v
 	}
 	p, hp := &fakePump{}, &fakePump{}
@@ -597,6 +601,10 @@ func TestSwimTodaySurvivesRestart(t *testing.T) {
 
 	c := map[string]any{"robot_id": "pool", "ptt_f": 88.0, "min_filter_hours": 0.0, "timezone": "America/Regina"}
 	for k, v := range conf {
+		if v == nil {
+			delete(c, k) // drop a default
+			continue
+		}
 		c[k] = v
 	}
 	v, err := New(context.Background(), natstest.Deps{"nats": h.nc, "pool-pump": h.pump, "heat-pump": h.hp}, c)
@@ -624,6 +632,10 @@ func (h *harness) restart(conf map[string]any) {
 	_ = h.th.Close(context.Background())
 	c := map[string]any{"robot_id": "pool", "ptt_f": 88.0, "min_filter_hours": 0.0, "timezone": "America/Regina"}
 	for k, v := range conf {
+		if v == nil {
+			delete(c, k) // drop a default
+			continue
+		}
 		c[k] = v
 	}
 	v, err := New(context.Background(), natstest.Deps{"nats": h.nc, "pool-pump": h.pump, "heat-pump": h.hp}, c)

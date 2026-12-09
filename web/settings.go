@@ -98,12 +98,12 @@ var catalog = []*Setting{
 		Live: []liveCommand{cmd(thermostatCmd, "set_hptt", "c")}, Default: 0.0},
 	{Key: "restart_margin_f", Label: "Re-heat when this far below", Help: "In a swimming window, heating starts again once the pool is this far below the swimming temperature.",
 		Group: "Heating", Page: "settings", Type: tNumber, Unit: "°F", Paths: []path{p("thermostat.restart_margin_f")}, Min: 0, Max: 10, Step: 0.5},
-	{Key: "heat_program", Label: "Heating pump program", Help: "The Pentair program the robot runs to heat (a manual program: it runs until stopped).",
+	{Key: "heat_program", Label: "Heating pump program", Help: "The Pentair program the robot runs to heat, and to filter (a manual program: it runs until stopped).",
 		Group: "Heating", Page: "settings", Type: tString, Paths: []path{p("thermostat.heat_program")}},
 	{Key: "no_swim_windows", Label: "Never-swimming windows", Help: "Nobody swims: any pump program is stopped once the day's filtration is done (except the robot's own pre-heat).",
 		Group: "Heating", Page: "settings", Type: tWindows, Paths: []path{p("thermostat.no_swim_windows")}},
-	{Key: "min_filter_hours", Label: "Daily filtration", Help: "The pump runs at least this long each day before the robot stops any program.",
-		Group: "Heating", Page: "settings", Type: tNumber, Unit: "h", Paths: []path{p("thermostat.min_filter_hours")}, Min: 0, Max: 24, Step: 0.5},
+	{Key: "filter_windows", Label: "Filtration windows", Help: "Each day the pump runs as long as these windows add up to (e.g. 10:00-14:00 = 4 h), heat pump off. Time the pump already ran that day (heating, samples) counts, so the robot only starts filtering in a window if the day is short, and stops once it is met. No program is stopped before then. Windows must not cross midnight. Empty = no daily minimum.",
+		Group: "Filtration", Page: "settings", Type: tWindows, Paths: []path{p("thermostat.filter_windows")}},
 
 	// Pre-heating.
 	{Key: "preheat", Label: "Pre-heat", Help: "Start heating early so the pool is at temperature when a swimming window opens.",

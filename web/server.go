@@ -590,6 +590,9 @@ func buildStatus(now time.Time, latest map[string]Reading, vals map[string]any, 
 			h["air_f"] = math.Round(cToF(f))
 		}
 		h["held_off"] = th["heat_pump_held_off"] == true
+		if w, ok := th["heat_pump_wanted"].(bool); ok {
+			h["wanted"] = w
+		}
 		out["heat_pump"] = h
 	}
 
@@ -607,6 +610,8 @@ func buildStatus(now time.Time, latest map[string]Reading, vals map[string]any, 
 		doing = "Pre-heating for the " + clock(ready) + " swim"
 	case th["heating_run"] == true:
 		doing = "Heating"
+	case th["filtering"] == true:
+		doing = "Filtering"
 	case running && program == "Gorai":
 		doing = "Taking a sample"
 	case running:

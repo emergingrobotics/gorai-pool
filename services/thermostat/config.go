@@ -23,9 +23,10 @@ type config struct {
 	heatPumpName       string // needed only with hpttC
 	pumpSubject        string // .data subjects watched for readings
 	heatPumpSubject    string
-	samplerEventSubj   string // sampler events: a forced sample in progress is left alone
-	tickSubject        string // clock tick: state is published (and progress saved) on each one
-	minFilter          time.Duration
+	samplerEventSubj   string        // sampler events: a forced sample in progress is left alone
+	tickSubject        string        // clock tick: state is published (and progress saved) on each one
+	minFilter          time.Duration // pump run time a day before any program is stopped
+	filter             []window      // filtration windows: run heatProgram here until minFilter is met; minFilter = their length
 	minFlowTime        time.Duration // water must flow this long before a temperature counts
 	maxReadingAge      time.Duration // older heat pump readings are not acted on
 	stopCooldown       time.Duration // after a stop, wait this long before trying again
@@ -246,6 +247,29 @@ func parseConfig(conf map[string]any) (*config, error) {
 	}
 	if c.heatProgram != "" && c.heatProgram == c.samplerProgramName {
 		return nil, fmt.Errorf("heat_program must not be the sampler's program %q", c.samplerProgramName)
+	}
+	if c.filter, err = parseWindows(conf["filter_windows"]); err != nil {
+		return nil, fmt.Errorf("filter_windows: %w", err)
+	}
+	if len(c.filter) > 0 {
+		if _, ok := conf["min_filter_hours"]; ok {
+			return nil, fmt.Errorf("filter_windows and min_filter_hours: use one (the daily filtration is the windows' length)")
+		}
+		if c.heatProgram == "" {
+			return nil, fmt.Errorf("filter_windows needs heat_program: the pump program it runs to filter")
+		}
+		total := 0
+		for m := 0; m < 24*60; m++ {
+			if inAny(c.filter, m) {
+				total++
+			}
+		}
+		for _, w := range c.filter {
+			if w.end < w.start {
+				return nil, fmt.Errorf("filter_windows: %s crosses midnight; filtration is counted per day", w)
+			}
+		}
+		c.minFilter = time.Duration(total) * time.Minute
 	}
 	if m, ok, err := number(conf["restart_margin_f"]); err != nil {
 		return nil, fmt.Errorf("restart_margin_f: %w", err)

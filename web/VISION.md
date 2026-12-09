@@ -72,7 +72,8 @@ with the config key small beside it:
 
 | Group | Settings |
 |---|---|
-| Thermostat | `restart_margin_f`, `min_filter_hours`, `no_swim_windows`, `heat_program`, `hptt_c` (heat pump target), `min_flow_time`, `max_reading_age`, `stop_cooldown`, `start_cooldown`, `max_sample_age` |
+| Filtration | `filter_windows` (the day's filtration is their length) |
+| Thermostat | `restart_margin_f`, `no_swim_windows`, `heat_program`, `hptt_c` (heat pump target), `min_flow_time`, `max_reading_age`, `stop_cooldown`, `start_cooldown`, `max_sample_age` |
 | Pre-heating | `preheat` on/off, `heat_rate_f_per_h` (and the learned rate, read-only, with a reset), `preheat_margin`, `preheat_max` |
 | Hourly sample | `program`, `at_minute`, `max_wait`, `min_flow_time`, `heat_pump_refresh`, `sample_on_start`; a **Sample now** button |
 | Equipment polling | pump and heat pump `poll_interval` |
@@ -174,22 +175,21 @@ thermostat's NATS KV and expire with the day; the site leaves them there.
   always does);
 - the **heat pump is turned off** (its power, through the heat pump service's
   `set_power`), so nothing heats while the robot is off, whatever the Pentair schedules
-  run. Its power state before that is saved (NATS KV), and the heat pump target is left
-  as it is;
+  run. The heat pump target is left as it is;
 - while off, the robot turns the heat pump back off if someone switches it on in the app,
   and says so on page 1 (*Heat pump held off — robot disabled*).
 
-The Pentair schedules then run the pump on their own, for filtration only. **On** puts
-the heat pump's power back the way it was before the robot was turned off, and the
-thermostat and sampler return to normal on the next tick.
+The Pentair schedules then run the pump on their own, for filtration only. **On** hands
+the heat pump back to the robot's usual rule (on only while it is heating the pool, off
+otherwise; README, *Heat pump power*), and the thermostat and sampler return to normal on
+the next tick.
 
 This needs a robot change: an `enabled` setting/command in the thermostat and sampler
 (persisted in `robot.json` like any other setting), published in their state; the
-thermostat (or a small new service) owns turning the heat pump off and restoring it; the
-`PumpRunningInNoSwimWindow` alert is skipped while disabled, and a new alert fires if the
-heat pump is heating while the robot is off. The robot's rule changes from "never the heat
-pump's power" to "the heat pump's power only to hold it off while disabled" (the sampler's
-switching during samples stays as it is). Stopping the `gorai-pool`
+thermostat owns the heat pump's power; the `PumpRunningInNoSwimWindow` alert is skipped
+while disabled, and an alert fires if the heat pump heats while the robot wants it off.
+(Built; the robot's rule is now "the heat pump on only while heating", which covers
+disabled; the sampler's switching during samples stays as it is.) Stopping the `gorai-pool`
 service is the wrong "off": it would also stop the recording and the alerts.
 
 ## Security
@@ -256,5 +256,5 @@ Taken 2026-12-02:
 | Hostname | `pool.emergingrobotics.ai` |
 | Cognito | Reuse the Emerging Robotics user pool: new app client, group `pool`. |
 | Where the code lives | Its own Go module in `./web`; validation via `gorai-pool validate`. |
-| Robot off | Hands-off, **and the heat pump is turned off** (restored to its previous power when the robot is turned back on). |
+| Robot off | Hands-off, **and the heat pump is turned off** (when the robot is turned back on, it is on only while the robot heats). |
 | Units | °F first everywhere, °C small. |

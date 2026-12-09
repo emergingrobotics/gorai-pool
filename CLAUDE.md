@@ -31,12 +31,13 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
   `make watch|sample-now|swim-today|web-run|tunnel HOST=...` reach them through an ssh tunnel.
 - `services/sampler/` — `sampler/pool`: hourly sample. Controls real equipment (pump program, heat
   pump power); cleanup must always run. See the README section before changing it.
-- `services/thermostat/` — `thermostat/pool`: stops the pump at the pool target (PTT) once the
-  day's minimum filtration has run; in swimming windows starts `heat_program` when the pool is
+- `services/thermostat/` — `thermostat/pool`: runs the day's filtration (`filter_windows`; their
+  length is the daily minimum, heating time counts, heating takes priority); stops the pump at the
+  pool target (PTT) once that filtration has run; in swimming windows starts `heat_program` when the pool is
   cold; pre-heats before a swimming window (`docs/preheat.md` is the spec; keep code and spec
   in step); in no-swim windows stops any program but its own pre-heat. Commands real equipment (pump `start_program` and
-  `stop`; heat pump `set_temperature` to keep it at `hptt_c`; its power only to hold it off while the
-  robot is switched off, `enabled: false`, see `enabled.go`). See the README section before changing it.
+  `stop`; heat pump `set_temperature` to keep it at `hptt_c`; its power: on only while the thermostat is
+  heating, off otherwise, including robot off and no swimming today, see `heatpower.go`). See the README section before changing it.
 - `checkconfig.go` — `gorai-pool check-config robot.json`: the services' own settings checks
   (`CheckConfig` in thermostat and sampler); `gorai validate` only checks the file's shape.
 - `web/` — the pool control web site (`web/VISION.md`), its own Go module.
@@ -52,3 +53,6 @@ Same robot shape as `../olliebot` and `../gorai-lights` in the gorai-all workspa
   Never switch back to embedded NATS. (There is no `embedded` key in the RDL; `external` is the switch.)
 - Recorder output must stay valid for `/api/v1/import/prometheus`; keep label cardinality low.
 - `make check` (gofmt, vet, `go test -race`) before committing.
+- AWS and GitHub credentials come from the YubiKey: `aws-*` goals re-run under `withaws`
+  (no `--profile` while `AWS_ACCESS_KEY_ID` is set), `release` under `withgh`. Keep new
+  aws calls on `$(AWS_POOL)` / the scripts' `aws_` helpers; never add plaintext credentials.

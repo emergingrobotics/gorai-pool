@@ -3,9 +3,9 @@ package thermostat
 // The heat pump's own target (HPTT). With hptt_c set, the thermostat keeps the
 // heat pump's target there: whenever a heat pump reading shows another target
 // (at start-up, or after someone changes it in the app), it sends the heat pump
-// set_temperature, at most once per hpttRetry. The heat pump's power is never
-// touched. A high HPTT keeps the compressor at full speed while the pump runs;
-// PTT, not HPTT, decides when heating stops.
+// set_temperature, at most once per hpttRetry. Its power is heatpower.go's.
+// A high HPTT keeps the compressor at full speed while it heats; PTT, not
+// HPTT, decides when heating stops.
 
 import (
 	"context"

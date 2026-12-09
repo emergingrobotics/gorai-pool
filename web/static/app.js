@@ -270,7 +270,9 @@ async function refresh() {
   }
   if (st.heat_pump) {
     const h = st.heat_pump;
-    let s = h.held_off ? "Heat pump held off" : h.power ? `Heat pump on, ${h.state}` : "Heat pump off";
+    let s = h.held_off ? "Heat pump held off"
+      : h.power ? `Heat pump on, ${h.state}`
+      : h.wanted === false ? "Heat pump off (not heating)" : "Heat pump off";
     if (h.compressor) s += ` · compressor ${h.compressor_pct ?? ""}%`;
     if (h.target_f) s += ` · target ${h.target_f}°F`;
     if (h.air_f) s += ` · air ${h.air_f}°F`;

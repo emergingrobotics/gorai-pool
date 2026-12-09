@@ -15,6 +15,13 @@
 # POOL_ENV_PARAMETER (the Makefile sets them).
 set -euo pipefail
 
+# The AWS key comes from the YubiKey (sops): run once under withaws so every aws
+# call below shares one PIN + touch. --profile only without that key in the
+# environment (with it the CLI ignores the key and asks the YubiKey again).
+if [ -z "${AWS_ACCESS_KEY_ID:-}${_WITHAWS:-}" ] && command -v withaws >/dev/null; then
+	_WITHAWS=1 exec withaws "$0" "$@"
+fi
+
 COGNITO_PROFILE=${COGNITO_PROFILE:-herlein-main-2025}
 COGNITO_REGION=${COGNITO_REGION:-us-east-1}
 COGNITO_POOL_ID=${COGNITO_POOL_ID:?set COGNITO_POOL_ID (the Emerging Robotics user pool)}
@@ -24,8 +31,11 @@ POOL_WEB_USERS=${POOL_WEB_USERS:-}
 POOL_ENV_PARAMETER=${POOL_ENV_PARAMETER:-/er/pool/gorai-pool-env}
 CLIENT_NAME=gorai-pool-web
 
-cog() { aws --profile "$COGNITO_PROFILE" --region "$COGNITO_REGION" cognito-idp "$@"; }
-ssm() { aws --profile "${POOL_AWS_PROFILE:-herlein-main-2025}" --region "${POOL_AWS_REGION:-us-west-2}" ssm "$@"; }
+cog_profile=(--profile "$COGNITO_PROFILE")
+ssm_profile=(--profile "${POOL_AWS_PROFILE:-herlein-main-2025}")
+[ -z "${AWS_ACCESS_KEY_ID:-}" ] || { cog_profile=(); ssm_profile=(); }
+cog() { aws "${cog_profile[@]}" --region "$COGNITO_REGION" cognito-idp "$@"; }
+ssm() { aws "${ssm_profile[@]}" --region "${POOL_AWS_REGION:-us-west-2}" ssm "$@"; }
 
 if ! cog get-group --user-pool-id "$COGNITO_POOL_ID" --group-name "$POOL_WEB_GROUP" >/dev/null 2>&1; then
 	cog create-group --user-pool-id "$COGNITO_POOL_ID" --group-name "$POOL_WEB_GROUP" \

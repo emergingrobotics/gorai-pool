@@ -70,7 +70,7 @@
         "enabled": true,
         "ptt_f": 88,
         "hptt_c": 40,
-        "min_filter_hours": 1,
+        "filter_windows": ["10:00-14:00"],
         "swim_windows": ["14:00-18:00"],
         "no_swim_windows": ["21:00-09:00"],
         "heat_program": "TemperatureUp",

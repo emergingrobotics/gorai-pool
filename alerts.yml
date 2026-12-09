@@ -119,13 +119,13 @@ groups:
         annotations:
           summary: "the pump has run 30m in the no-swim window after filtration was met: the thermostat's stop is not working"
 
-      - alert: HeatPumpHeatingWhileRobotOff
+      - alert: HeatPumpHeatingWhenNotWanted
         expr: >-
-          max(heat_pump_compressor_running) == 1 and on() max(thermostat_enabled) == 0
+          max(heat_pump_compressor_running) == 1 and on() max(thermostat_heat_pump_wanted) == 0
         for: 15m
         labels: { severity: warning }
         annotations:
-          summary: "the robot is switched off but the heat pump has been heating for 15m: holding it off is not working"
+          summary: "the heat pump has been heating for 15m while the robot wants it off (robot off, no swimming, or not heating): turning it off is not working"
 
       - alert: PoolOverTarget
         expr: >-

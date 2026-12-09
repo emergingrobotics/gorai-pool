@@ -30,6 +30,7 @@ const (
 const (
 	kindHeat    = "heat"    // started in a swimming window
 	kindPreheat = "preheat" // started before one, for readyBy
+	kindFilter  = "filter"  // started in a filtration window to make up the day's filtration; no heating
 )
 
 // preheatPlan is when to start heating for the next swimming window.
@@ -112,7 +113,7 @@ func (t *Thermostat) preheatWantedLocked(now time.Time) bool {
 // noteRunReadingLocked keeps the first and last trusted pool readings of our
 // run, for learning the rate. Caller holds mu.
 func (t *Thermostat) noteRunReadingLocked(c float64, ts time.Time) {
-	if !t.ownRun {
+	if !t.ownRun || t.runKind == kindFilter {
 		return
 	}
 	if t.runFirstAt.IsZero() {
@@ -271,7 +272,7 @@ func parseSavedRun(raw string) (started time.Time, kind string, readyBy time.Tim
 		return started, "", readyBy, err
 	}
 	kind = v.Kind
-	if kind != kindPreheat {
+	if kind != kindPreheat && kind != kindFilter {
 		kind = kindHeat
 	}
 	if v.ReadyBy != "" {

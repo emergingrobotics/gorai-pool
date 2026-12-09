@@ -1,0 +1,24 @@
+{
+  "//": "Profile for developing gorai-pool. Interactive: run `agentdev` here, then `claude`. make build, make test and make check (robot + web) run inside, with Go modules from the public proxy (no ../go.work in the sandbox, so tagged releases are used).",
+  "//host-only": "Commits work inside; push from the host. Anything that touches the pool host or real equipment stays on the host: make deploy, install-services, tunnel, watch, sample-now, swim-today, run, stack-*, aws-*, alerts-check (Docker).",
+  "//secrets": ".envrc (Pentair/AquaTemp logins, pool host) is deliberately not injected, so the agent cannot drive the pump or heat pump.",
+
+  "image": "ghcr.io/gherlein/agentdev:latest",
+
+  "workspace": { "source": ".", "mount": "gorai-pool", "mode": "rw" },
+
+  "network": {
+    "mode": "allowlist",
+    "allow": [
+      "api.anthropic.com",
+      "platform.claude.com",
+      "proxy.golang.org",
+      "sum.golang.org"
+    ],
+    "log": true
+  },
+
+  "mounts": { "agent_folder": "~/.agentdev/homes/gorai-pool" },
+
+  "host_login": true
+}

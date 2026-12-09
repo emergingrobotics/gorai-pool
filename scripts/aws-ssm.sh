@@ -9,10 +9,19 @@
 # (seconds to wait, default 600).
 set -euo pipefail
 
+# The AWS key comes from the YubiKey (sops): run once under withaws so every aws
+# call below shares one PIN + touch. --profile only without that key in the
+# environment (with it the CLI ignores the key and asks the YubiKey again).
+if [ -z "${AWS_ACCESS_KEY_ID:-}${_WITHAWS:-}" ] && command -v withaws >/dev/null; then
+	_WITHAWS=1 exec withaws "$0" "$@"
+fi
+
 [ $# -gt 0 ] || { echo "usage: $0 'command' ['command' ...]" >&2; exit 2; }
 NAME=${POOL_INSTANCE_NAME:-er-pool}
 TIMEOUT=${SSM_TIMEOUT:-600}
-aws_() { aws --profile "${POOL_AWS_PROFILE:-herlein-main-2025}" --region "${POOL_AWS_REGION:-us-west-2}" "$@"; }
+profile=(--profile "${POOL_AWS_PROFILE:-herlein-main-2025}")
+[ -z "${AWS_ACCESS_KEY_ID:-}" ] || profile=()
+aws_() { aws "${profile[@]}" --region "${POOL_AWS_REGION:-us-west-2}" "$@"; }
 
 iid=$(aws_ ec2 describe-instances \
 	--filters "Name=tag:Name,Values=$NAME" Name=instance-state-name,Values=running \

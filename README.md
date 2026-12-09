@@ -96,6 +96,15 @@ make watch HOST=172.23.23.249   # over an ssh tunnel (ZeroTier): NATS listens on
 make tunnel HOST=172.23.23.249  # NATS on localhost:14222, vmui on http://localhost:18428/vmui until Ctrl-C
 ```
 
+The AWS key and the GitHub token are sops-encrypted and unlocked by the YubiKey. Each
+`aws-*` command re-runs itself under `withaws`, so the whole command (even
+`make aws-publish aws-install`) asks for **one PIN + touch**; `--profile` is dropped
+inside it, because with it the CLI ignores that key and asks again.
+`scripts/aws-ssm.sh` and `scripts/aws-web-cognito.sh` wrap themselves the same way
+when run directly. `make release V=vX.Y.Z` runs under `withgh`: one PIN + touch
+for the fetch, the atomic push of main + the tag (git over HTTPS with the token),
+and `gh run watch` of the release build.
+
 At first boot er-pool installs NATS, VictoriaMetrics and, if a release and the logins
 are already published, the robot, but leaves the robot stopped and disabled. A rebuilt
 instance installs whatever is in S3, so publish with `make aws-publish`, not
@@ -269,15 +278,56 @@ energy. The thermostat:
    water temperatures, the reading is at most `max_reading_age` (10m) old, and water
    has flowed for `min_flow_time` (5m), so it is pool water, not pipe water.
 2. When such a reading is at or above PTT while a program runs, sends the pump
-   `stop`. Pentair schedules start it again later; the check repeats each time.
-3. **Filtration first**: it does not stop a program until the pump has run
-   `min_filter_hours` (1; `0` stops at once) today, in the robot's `timezone`. Until then it
-   publishes `stop_deferred` and the heat pump keeps heating past PTT. Run time is
-   counted from the pump's readings and kept in NATS KV across restarts.
-4. Never turns the heat pump on or off (only its target, above) except to hold it off while
-   the robot is switched off (below), and leaves the sampler's forced sample (and its
-   `Gorai` program) alone. After a stop it waits `stop_cooldown` (3m) before trying
-   again.
+   `stop`. The check repeats each time water flows.
+3. **Filtration first**: it does not stop a program until the pump has run the day's
+   filtration (below) today, in the robot's `timezone`. Until then it publishes
+   `stop_deferred` and the pump keeps filtering, with the heat pump off. Run time is
+   counted from the pump's readings (any program: heating, samples, schedules) and kept
+   in NATS KV across restarts.
+4. **Heat pump on only while heating** (below), and leaves the sampler's forced sample
+   (and its `Gorai` program) alone. After a stop it waits `stop_cooldown` (3m) before
+   trying again.
+
+### Filtration
+
+`filter_windows` (`["10:00-14:00"]`; Settings page, *Filtration*) sets the day's
+filtration: **their total length** (4 h). The robot does not rely on Pentair schedules:
+
+- In a filtration window, with the pump off and today's run time short of that, it starts
+  `heat_program` (`filter_started`), heat pump **off**, and stops it once the day's run
+  time is met (`filter_met`), inside the window or after it. Pump time from heating
+  earlier in the day counts, so after a long heat it may not run at all, or only to make
+  up the rest.
+- **Heating comes first**: when heating is wanted during a filtration run (a cold pool in
+  a swimming window, a pre-heat due), the run becomes a heating run (same program, no
+  pump command; `heat_started`/`preheat_started` with `from_filter`) and the heat pump
+  comes on. Its time still counts as filtration.
+- If the pump stops mid-run (someone, a power cut) it is started again while in the window,
+  after `start_cooldown`.
+- Windows must not cross midnight (run time is counted per local day). They may overlap
+  any other window. Robot off: no filtration runs (hands-off).
+- Without `filter_windows`, `min_filter_hours` (default 0) only holds stops back and the
+  robot starts no filtration; the two cannot be set together.
+- State: `filtering`, `filter_windows`, `filter_s`, `min_filter_s`, `filter_met`.
+
+### Heat pump power
+
+Left on, the heat pump heats through every pump run, filtration included. So the
+thermostat switches it (`set_power`) **on only while it is heating the pool**:
+
+- **On**: the robot is enabled, the pool is below PTT, and either the thermostat's own
+  heating run is on (a swimming window's, or a pre-heat still wanted for its window), or
+  some other program runs the pump inside a swimming window.
+- **Off** at every other time: the robot switched off, no swimming today (`make swim-today
+  W=none`), the no-swim window, filtration (the robot's own runs, or schedules) outside
+  swimming windows, the pool at PTT, a run held on only for filtration (`stop_deferred`).
+- Someone turning it on in the Aqua Temp app is undone; to heat, use a swimming window.
+- Power commands are at least 5 minutes apart (the compressor's sake), and none during a
+  sample or until a heat pump reading taken after it (the sampler switches it off and back
+  as it found it).
+- Events `heat_pump_on` / `heat_pump_off` (with `reason`), `heat_pump_power_failed`. State
+  `heat_pump_power`, `heat_pump_wanted` and `heat_pump_why` (the reason). Alert
+  `HeatPumpHeatingWhenNotWanted` fires if it heats for 15m while not wanted.
 
 The heat pump reads in 0.5°C steps, so 88°F (31.1°C) trips at the 31.5°C reading
 (88.7°F); set 87.8°F to stop at 31.0°C.
@@ -290,7 +340,7 @@ lists (a range may cross midnight; the two kinds must not overlap):
 | Window | `robot.json` | What the thermostat does |
 |---|---|---|
 | Swimming | `swim_windows` (`14:00-18:00`) | If the pump is off and the pool is at or below PTT − `restart_margin_f` (1°F, so 87°F: the 30.5°C reading), starts `heat_program` (`TemperatureUp`, a manual program, so it runs until stopped). The PTT stop above ends the run. A run it started is stopped when the window ends, even across a robot restart (saved in KV as `heat_run`; a run replaced by another program is no longer its own). |
-| Never swimming | `no_swim_windows` (`21:00-09:00`) | Never starts the pump, except to pre-heat (below). Stops any running program (Pentair schedules included; not its own pre-heat), whatever the temperature, once the day's filtration is met. |
+| Never swimming | `no_swim_windows` (`21:00-09:00`) | Never starts the pump, except to pre-heat (below) or to filter in a filtration window that overlaps it. Stops any running program (Pentair schedules included; not its own pre-heat or filtration run), whatever the temperature, once the day's filtration is met. |
 | Neither | | Only the PTT stop. |
 
 - With the pump off, the only pool temperature is the sampler's hourly reading, so a cold
@@ -342,12 +392,12 @@ pool is at PTT when it opens ([docs/preheat.md](docs/preheat.md) has the data be
 
 State is published every minute on `gorai.pool.thermostat.data` and recorded as
 `thermostat_*` (`ptt_f`, `pool_temp_c`, `at_target`, `filter_s`, `filter_met`,
-`pump_running`, `in_swim_window`, `in_no_swim_window`, `heating_run`, `preheating`,
+`pump_running`, `in_swim_window`, `in_no_swim_window`, `heating_run`, `filtering`, `preheating`,
 `heat_rate_f_per_h`, `hptt_c`, `heat_pump_target_c` (as the heat pump reports it), and while a pre-heat is planned `preheat_start_at_s`,
 `preheat_ready_by_s`, `preheat_need_h`, `expected_f_at_ready`, `preheat_short`). Events on
-`gorai.pool.thermostat.event`: `heat_started`, `preheat_started`, `preheat_short`,
+`gorai.pool.thermostat.event`: `heat_started`, `preheat_started`, `preheat_short`, `filter_started`,
 `start_failed`, the reason for a stop (`ptt_reached`, `no_swim_window`,
-`swim_window_ended`, `preheat_cancelled`) followed by `pump_stopped` or `stop_failed`,
+`swim_window_ended`, `preheat_cancelled`, `filter_met`) followed by `pump_stopped` or `stop_failed`,
 `stop_deferred` (with the stop it held back in `deferred`), `ptt_changed`,
 `swim_windows_changed`, `preheat_today`, `heat_rate_learned`, `hptt_set`, `hptt_set_failed`,
 `hptt_changed`. `get_state` also returns `swim_windows` (today's) and `swim_override`.
@@ -371,15 +421,15 @@ the robot **hands-off**: it keeps reading, recording and alerting, but commands 
 
 - The thermostat starts and stops nothing. If its own heating run is on, it stops it first
   (`robot_disabled`, once filtration is met).
-- It **holds the heat pump off**: saves its power state (KV `hold_hp_was_on`), switches it
-  off (`heat_pump_held_off`), and off again if someone turns it on in the app (at most
-  every 5 minutes). The heat pump target is left alone.
+- It **holds the heat pump off** (`heat_pump_off`, reason `robot_disabled`), and off again
+  if someone turns it on in the app (at most every 5 minutes). The heat pump target is left
+  alone.
 - The sampler takes no forced samples (`sample_skipped`, reason `disabled`; `sample_now`
   is refused); an observed sample while a schedule runs the pump is still recorded.
-- Enabling restores the heat pump's power as it was (not during a sample), and the
+- Enabling hands the heat pump back to the usual rule (on only while heating), and the
   thermostat and sampler carry on.
 - State: `thermostat_enabled`, `thermostat_heat_pump_held_off`. Alerts: `SamplesFailing`
-  and `PumpRunningInNoSwimWindow` are quiet while disabled; `HeatPumpHeatingWhileRobotOff`
+  and `PumpRunningInNoSwimWindow` are quiet while disabled; `HeatPumpHeatingWhenNotWanted`
   fires if the heat pump heats for 15m anyway.
 
 ```bash

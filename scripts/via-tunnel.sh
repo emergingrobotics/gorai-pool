@@ -11,6 +11,12 @@
 # again every few seconds, so a client that reconnects by itself (pool-watch
 # retries NATS forever) carries on once the host is back.
 #
+# ssh goes through one shared connection per host (SSH_MUX, as the Makefile
+# sets it): it is opened here in the foreground, so a YubiKey PIN or touch is
+# asked once, and the tunnel (which cannot prompt) rides on it. If the shared
+# connection is lost, the tunnel cannot re-authenticate by itself: it says so
+# and keeps trying; run `ssh HOST true` in another terminal to bring it back.
+#
 # With HOST empty the command runs as is (the local Docker test stack).
 set -euo pipefail
 
@@ -21,6 +27,7 @@ shift
 nats_port=${TUNNEL_NATS_PORT:-14222}
 vm_port=${TUNNEL_VM_PORT:-18428}
 retry=${TUNNEL_RETRY:-5}
+mux=${SSH_MUX:--o ControlMaster=auto -o ControlPath=$HOME/.ssh/gorai-pool-%C -o ControlPersist=10m}
 
 open_port() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
@@ -31,19 +38,27 @@ for port in "$nats_port" "$vm_port"; do
 	fi
 done
 
+# Authenticate once, here, where ssh can prompt (PIN, touch).
+# shellcheck disable=SC2086 # mux is a list of options
+if ! ssh $mux -o ConnectTimeout=10 "$host" true; then
+	echo "ssh to $host failed" >&2
+	exit 1
+fi
+
 # keep_tunnel: run ssh, and run it again whenever it exits, until killed.
 keep_tunnel() {
 	local ssh_pid=
 	trap '[ -z "$ssh_pid" ] || kill "$ssh_pid" 2>/dev/null; exit 0' TERM INT
 	while :; do
 		# ServerAlive*: a connection that died silently is noticed in ~45s.
-		ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
+		# shellcheck disable=SC2086
+		ssh $mux -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 \
 			-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -N \
 			-L "127.0.0.1:$nats_port:127.0.0.1:4222" -L "127.0.0.1:$vm_port:127.0.0.1:8428" "$host" &
 		ssh_pid=$!
 		wait "$ssh_pid" || true
 		ssh_pid=
-		echo "via-tunnel: ssh tunnel to $host closed; reopening in ${retry}s" >&2
+		echo "via-tunnel: ssh tunnel to $host closed; reopening in ${retry}s (if it needs your YubiKey: ssh $host true, in another terminal)" >&2
 		sleep "$retry"
 	done
 }
