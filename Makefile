@@ -130,7 +130,7 @@ stack-down: ## Local test: stop the Docker stack (data stays in ./data)
 stack-logs: ## Local test: follow the Docker robot's logs
 	$(COMPOSE) logs -f --tail=100 robot
 
-tunnel: ## Bring a pool host's NATS (localhost:14222) and vmui (http://localhost:18428/vmui) here until Ctrl-C: make tunnel HOST=172.23.23.249
+tunnel: ## Bring a pool host's NATS (localhost:14222) and vmui (http://localhost:18428/vmui) here until Ctrl-C: make tunnel HOST=<pool-host>
 	@test -n "$(HOST)" || { echo "make tunnel HOST=<pool host>"; exit 1; }
 	@echo "NATS: $(TOOL_NATS)   vmui: $(TOOL_VM)/vmui   (Ctrl-C to close)"
 	@$(VIA) sleep infinity

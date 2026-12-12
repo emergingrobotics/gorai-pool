@@ -125,7 +125,7 @@ Cognito user pool first.
 ## Local preview
 
 ```bash
-make web-run HOST=172.23.23.249           # http://localhost:8099, er-pool's live data (ssh tunnel), read-only
+make web-run HOST=<pool-host>           # http://localhost:8099, er-pool's live data (ssh tunnel), read-only
 make web-run HOST=... WEB_LIVE=1    # sends changes to that robot: careful
 make web-test                       # gofmt, vet, tests (part of make check)
 ```

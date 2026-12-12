@@ -92,8 +92,8 @@ make aws-stop      # stop + disable it (stays off across reboots and later insta
 make aws-status    # robot, NATS, VictoriaMetrics, monitoring, ZeroTier, dev bootstrap; the release
 make aws-alerts    # what is firing (Watchdog always is) and the silences
 make aws-test-alert  # a test warning through Alertmanager: proves delivery to your phone
-make watch HOST=172.23.23.249   # over an ssh tunnel (ZeroTier): NATS listens on er-pool's localhost only
-make tunnel HOST=172.23.23.249  # NATS on localhost:14222, vmui on http://localhost:18428/vmui until Ctrl-C
+make watch HOST=<pool-host>   # over an ssh tunnel (ZeroTier): NATS listens on er-pool's localhost only
+make tunnel HOST=<pool-host>  # NATS on localhost:14222, vmui on http://localhost:18428/vmui until Ctrl-C
 ```
 
 The AWS key and the GitHub token are sops-encrypted and unlocked by the YubiKey. Each
@@ -126,7 +126,7 @@ deploy **merges** the release's `robot.json` with the settings people changed on
 ```bash
 make aws-web-cognito      # once: Cognito group + app client, site settings into SSM
 make aws-ports            # what listens on er-pool, what the security group lets in
-make web-run HOST=172.23.23.249   # local read-only preview against er-pool's data (ssh tunnel)
+make web-run HOST=<pool-host>   # local read-only preview against er-pool's data (ssh tunnel)
 ```
 
 ## Local testing (Docker)
