@@ -403,7 +403,7 @@ install_release node_exporter "$NODE_EXPORTER_VERSION" "$(version_of "$BIN_DIR/n
 # The systemd collector reports the state and restart count of the stack's units
 # ([.] not \. : systemd would eat the backslash).
 simple_unit "node_exporter: host metrics for gorai-pool" \
-	"$BIN_DIR/node_exporter --web.listen-address=127.0.0.1:$NODE_EXPORTER_PORT --collector.systemd --collector.systemd.enable-restarts-metrics --collector.systemd.unit-include=(gorai-pool|gorai-pool-web|caddy|nats-server|victoriametrics|vmalert|alertmanager|node_exporter|zerotier-one|ssh)[.]service" \
+	"$BIN_DIR/node_exporter --web.listen-address=127.0.0.1:$NODE_EXPORTER_PORT --collector.systemd --collector.systemd.enable-restarts-metrics --collector.systemd.unit-include=(gorai-pool|gorai-pool-web|caddy|nats-server|victoriametrics|vmalert|alertmanager|node_exporter|ssh)[.]service" \
 	>"$WORK/node_exporter.service"
 install_if_changed "$WORK/node_exporter.service" "$UNIT_DIR/node_exporter.service" 0644 && CHANGED[node_exporter]=1
 

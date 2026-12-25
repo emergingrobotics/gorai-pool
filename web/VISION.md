@@ -208,11 +208,11 @@ service is the wrong "off": it would also stop the recording and the alerts.
   security group opens **TCP 80 and 443** to the internet (80 only for the certificate
   challenge and the redirect to HTTPS); DNS is an A record to er-pool's Elastic IP. This is
   the first internet-facing port on the host, so: Caddy is the only thing listening on
-  80/443 in the security group (which admits only 80, 443 and 9993). NATS,
+  80/443 in the security group (which admits only 80 and 443). NATS,
   VictoriaMetrics, Alertmanager, vmalert, node_exporter and the robot's dashboard are
   bound to `127.0.0.1`; tools reach NATS and vmui over an ssh tunnel (`make watch
-  HOST=...`, `make tunnel`), so nothing on the ZeroTier network can command the pump
-  without an ssh key. `make aws-ports` lists what listens and what the group admits. HSTS; `/login` and
+  HOST=...`, `make tunnel`), so nothing can command the pump
+  without AWS credentials for SSM and an ssh key. `make aws-ports` lists what listens and what the group admits. HSTS; `/login` and
   `/callback` are rate-limited by the site itself (Caddy has no built-in limiter);
   Ubuntu's unattended security upgrades stay on.
 - The server talks to NATS and VictoriaMetrics on `localhost` only.

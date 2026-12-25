@@ -76,7 +76,7 @@ The logins reach the host only through `make install-services` (`/etc/gorai-pool
 ## Running on AWS (er-pool)
 
 `er/aws/servers/terraform/pool.tf` builds **er-pool**: an Ubuntu 24.04 arm64 instance
-with no inbound ports (SSM and ZeroTier only) that runs the same systemd services and
+with no inbound ports (SSM only; ssh runs over SSM, `Host er-pool` with `ssm-ssh`) that runs the same systemd services and
 doubles as a dev box. **Every step is explicit; nothing starts the robot on its own:**
 
 ```bash
@@ -89,10 +89,10 @@ make aws-install   # er-pool installs the published release + logins (via SSM). 
                    # if the release changed it.
 make aws-start     # enable + start the robot: from now on it drives the pump
 make aws-stop      # stop + disable it (stays off across reboots and later installs)
-make aws-status    # robot, NATS, VictoriaMetrics, monitoring, ZeroTier, dev bootstrap; the release
+make aws-status    # robot, NATS, VictoriaMetrics, monitoring, dev bootstrap; the release
 make aws-alerts    # what is firing (Watchdog always is) and the silences
 make aws-test-alert  # a test warning through Alertmanager: proves delivery to your phone
-make watch HOST=<pool-host>   # over an ssh tunnel (ZeroTier): NATS listens on er-pool's localhost only
+make watch HOST=<pool-host>   # over an ssh tunnel (ssh over SSM): NATS listens on er-pool's localhost only
 make tunnel HOST=<pool-host>  # NATS on localhost:14222, vmui on http://localhost:18428/vmui until Ctrl-C
 ```
 
@@ -616,7 +616,7 @@ active, so `make aws-stop` does not page; a crash loop or failed unit does.
 |---|---|---|
 | `RobotHung` | critical | robot active but nothing recorded for 5m (covers a hang that systemd cannot see) |
 | `UnitCrashLooping` / `UnitFailed` | critical | a stack unit restarted >2 times in 30m / is failed |
-| `ServiceDown` | critical | NATS, VictoriaMetrics, vmalert, Alertmanager or ZeroTier not running for 2m |
+| `ServiceDown` | critical | NATS, VictoriaMetrics, vmalert, Alertmanager, pool web or Caddy not running for 2m |
 | `PumpOffline` / `PumpAlarm` | critical | pump offline in Pentair Home 15m / reports an alarm |
 | `HeatPumpFault` | critical | heat pump reports a fault |
 | `EquipmentReadingsMissing` | critical | robot active but no pump or heat pump readings for 15m |

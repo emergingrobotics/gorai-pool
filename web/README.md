@@ -116,7 +116,7 @@ Cognito user pool first.
   page (`SupplementaryGroups=systemd-journal`: that is every unit's log, though the page asks
   only for `gorai-pool`'s, and only a journald cursor from the request reaches `journalctl`), and talks to NATS,
   VictoriaMetrics and vmalert on localhost. Caddy is the only thing the internet reaches
-  (security group: TCP 80/443; UDP 9993 for ZeroTier).
+  (security group: TCP 80/443 only).
 - What remains: whoever takes over the pool-web process can write `robot.json`, and the
   robot fills that file's `${VAR}`s with its Pentair and Aqua Temp logins, so a crafted
   config could send them elsewhere. The site itself only ever writes the managed setting

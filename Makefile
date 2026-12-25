@@ -46,6 +46,10 @@ AWS_POOL = aws $(AWS_PROFILE_ARG) --region $(POOL_AWS_REGION)
 # on a host without aws.env (it then falls back to the profile).
 WITHAWS         := $(if $(AWS_ACCESS_KEY_ID)$(_WITHAWS),,$(shell command -v withaws 2>/dev/null))
 AWS_GOALS       := $(filter aws-%,$(MAKECMDGOALS))
+# ssh goals, wrapped too when their host is an AWS one (er-*, ssh over SSM).
+SSH_GOALS       := $(filter deploy install-services host-status host-logs uninstall-services,$(MAKECMDGOALS))
+WRAP_GOALS      := $(AWS_GOALS) $(if $(filter er-%,$(GORAI_POOL_HOST) $(UNINSTALL_HOST)),$(SSH_GOALS))
+WRAP_GOALS      := $(strip $(WRAP_GOALS))
 AWS_PROFILE_ARG  = $(if $(AWS_ACCESS_KEY_ID),,--profile $(POOL_AWS_PROFILE))
 
 # GitHub: the token is sops-encrypted too (~/.secrets/gh.env). Targets that talk
@@ -57,16 +61,18 @@ WITHGH := $(if $(_WITHGH),,$(shell command -v withgh 2>/dev/null))
 POOL_BUCKET = $(or $(POOL_RELEASE_BUCKET),er-gorai-pool-$$($(AWS_POOL) sts get-caller-identity --query Account --output text))
 AWS_SSM = POOL_AWS_PROFILE=$(POOL_AWS_PROFILE) POOL_AWS_REGION=$(POOL_AWS_REGION) POOL_INSTANCE_NAME=$(POOL_INSTANCE_NAME) scripts/aws-ssm.sh
 
-# Bus for watch / sample-now / swim-today / web-run: HOST=<pool host> (ssh name or
-# ZeroTier address), or without HOST the local Docker test stack (NATS_PORT in
+# Bus for watch / sample-now / swim-today / web-run: HOST=<pool host> (ssh name,
+# e.g. er-pool over SSM), or without HOST the local Docker test stack (NATS_PORT in
 # .envrc). The pool host's NATS and VictoriaMetrics listen on its 127.0.0.1 only,
 # so with HOST the tools go through an ssh tunnel (scripts/via-tunnel.sh).
 HOST ?=
 
-# One ssh connection per host, shared by every ssh/scp (and the tunnel) and kept
-# 10 minutes after the last one: a YubiKey (PIN, touch) is asked once, not for
-# every command. `make ssh-close HOST=...` drops it.
-SSH_MUX := -o ControlMaster=auto -o ControlPath=$(HOME)/.ssh/gorai-pool-%C -o ControlPersist=10m
+# No shared ssh connection: ControlPersist hangs behind the SSM ProxyCommand
+# (ssm-ssh) that er-* hosts use. Instead, goals that ssh to an er-* host re-run
+# under withaws (below), so ssm-ssh finds the AWS key in the environment and the
+# whole command costs one YubiKey PIN + touch. SSH_MUX=... still adds options
+# for other hosts. `make ssh-close` closes a shared connection if one was set up.
+SSH_MUX ?=
 export SSH_MUX
 SSH := ssh $(SSH_MUX)
 SCP := scp $(SSH_MUX)
@@ -167,6 +173,13 @@ vm-down: ## Local test: stop the VictoriaMetrics container (data stays in data/v
 vm-logs: ## Local test: follow the VictoriaMetrics container logs
 	docker logs -f $(VM_CONTAINER)
 
+ifneq ($(and $(WITHAWS),$(WRAP_GOALS)),)
+# Outer make: hand the aws-* goals (and ssh goals for an er-* host) to one make
+# under withaws: one PIN + touch for all of them.
+$(WRAP_GOALS): _withaws ; @:
+_withaws:
+	@_WITHAWS=1 $(WITHAWS) $(MAKE) --no-print-directory $(WRAP_GOALS)
+else
 deploy: build-cross ## Update the robot on GORAI_POOL_HOST (binary + robot.json, merged with the web site's settings; validated, then restarted)
 	$(REQUIRE_HOST)
 	@$(SSH) $(GORAI_POOL_HOST) 'test -w $(ROBOT_DIR) && systemctl cat gorai-pool.service >/dev/null 2>&1' || { echo "gorai-pool is not installed on $(GORAI_POOL_HOST): make install-services first"; exit 1; }
@@ -221,12 +234,6 @@ uninstall-services: ## Remove the whole stack + data from UNINSTALL_HOST=<host> 
 		$(SCP) -q $(UNINSTALL_HOST):$$a "$$HOME/$$a" && echo "data archive: $$HOME/$$a (also ~/$$a on $(UNINSTALL_HOST))"; \
 	fi
 
-ifneq ($(and $(WITHAWS),$(AWS_GOALS)),)
-# Outer make: hand all the aws-* goals to one make under withaws (one PIN + touch).
-$(AWS_GOALS): _withaws ; @:
-_withaws:
-	@_WITHAWS=1 $(WITHAWS) $(MAKE) --no-print-directory $(AWS_GOALS)
-else
 aws-env: ## AWS: store the PENTAIR_*/AQUATEMP_* logins and ALERT_* delivery settings from .envrc in SSM (POOL_ENV_PARAMETER; keeps the web site's POOL_WEB_* lines)
 	@test -f .envrc || { echo "no .envrc: cp .envrc.example .envrc and fill in the logins"; exit 1; }
 	@f=$$(mktemp); trap 'rm -f "$$f"' EXIT; chmod 600 "$$f"; \
@@ -274,9 +281,8 @@ aws-start: ## AWS: enable and start the robot on er-pool (it will drive the pump
 aws-stop: ## AWS: stop and disable the robot on er-pool (stays off across reboots and installs)
 	@SSM_TIMEOUT=300 $(AWS_SSM) 'systemctl disable --now gorai-pool' 'echo "gorai-pool: $$(systemctl is-enabled gorai-pool), $$(systemctl is-active gorai-pool)"'
 
-aws-status: ## AWS: robot, web site, NATS, VictoriaMetrics, monitoring, ZeroTier and the dev bootstrap on er-pool (via SSM)
-	@$(AWS_SSM) 'for u in gorai-pool gorai-pool-web caddy nats-server victoriametrics node_exporter vmalert alertmanager zerotier-one er-dev-bootstrap; do printf "%-17s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done' \
-		'zerotier-cli listnetworks | tail -n +2'
+aws-status: ## AWS: robot, web site, NATS, VictoriaMetrics, monitoring and the dev bootstrap on er-pool (via SSM)
+	@$(AWS_SSM) 'for u in gorai-pool gorai-pool-web caddy nats-server victoriametrics node_exporter vmalert alertmanager er-dev-bootstrap; do printf "%-17s %s, %s\n" $$u "$$(systemctl is-enabled $$u 2>/dev/null)" "$$(systemctl is-active $$u)"; done'
 	@b=$(POOL_BUCKET); echo "published release: $$($(AWS_POOL) s3 cp --quiet s3://$$b/release/VERSION - 2>/dev/null || echo none)"; \
 	$(AWS_POOL) s3 ls s3://$$b/release/ | sed 's/^/  /'
 
@@ -291,9 +297,9 @@ aws-web-cognito: ## AWS: Cognito group + app client for the web site; its settin
 		POOL_WEB_USERS="$(POOL_WEB_USERS)" POOL_AWS_PROFILE=$(POOL_AWS_PROFILE) POOL_AWS_REGION=$(POOL_AWS_REGION) \
 		POOL_ENV_PARAMETER=$(POOL_ENV_PARAMETER) scripts/aws-web-cognito.sh
 
-# Every listening socket on er-pool: only ZeroTier, Caddy (80/443) and sshd on
-# ZeroTier may face the network; the security group admits only 80, 443, 9993.
-aws-ports: ## AWS: listening sockets on er-pool (only 80/443 Caddy, 9993 ZeroTier, sshd on ZeroTier should face out), and what the security group lets in
+# Every listening socket on er-pool: only Caddy (80/443) may face the network;
+# sshd is on 127.0.0.1 (reached over SSM). The security group admits only 80, 443.
+aws-ports: ## AWS: listening sockets on er-pool (only 80/443 Caddy should face out; sshd on 127.0.0.1), and what the security group lets in
 	@$(AWS_SSM) "ss -Hltnu | awk '{print \$$1, \$$5}' | sort -u"
 	@$(AWS_POOL) ec2 describe-security-groups --filters Name=group-name,Values=er-pool-sg \
 		--query 'SecurityGroups[].IpPermissions[].[IpProtocol,FromPort,ToPort]' --output text | sed 's/^/  sg allows: /'
@@ -338,7 +344,7 @@ web-test: ## Web site: gofmt, vet and tests (its own module, ./web)
 	@test -z "$$(gofmt -l web)" || { gofmt -l web; echo "gofmt needed"; exit 1; }
 	cd web && GOWORK=off go vet ./... && GOWORK=off go test -race ./...
 
-# Local preview without Cognito, against a robot's bus (HOST=<zerotier ip> for
+# Local preview without Cognito, against a robot's bus (HOST=er-pool for
 # er-pool, read-only by default: changes are not sent unless WEB_LIVE=1).
 web-run: ## Web site: run it locally on http://localhost:8099 as a dev user (HOST=<robot host>)
 	@d=$$(mktemp -d); cp $(ROBOT_CONFIG) "$$d/robot.json"; echo "robot.json copy in $$d"; \

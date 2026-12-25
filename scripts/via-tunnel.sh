@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a command against a pool host's NATS and VictoriaMetrics, which listen on
-# that host's 127.0.0.1 only: an ssh tunnel (over ZeroTier) brings them to this
+# that host's 127.0.0.1 only: an ssh tunnel (ssh over SSM) brings them to this
 # machine's 127.0.0.1:$TUNNEL_NATS_PORT and :$TUNNEL_VM_PORT for the length of
 # the command.
 #
@@ -11,23 +11,30 @@
 # again every few seconds, so a client that reconnects by itself (pool-watch
 # retries NATS forever) carries on once the host is back.
 #
-# ssh goes through one shared connection per host (SSH_MUX, as the Makefile
-# sets it): it is opened here in the foreground, so a YubiKey PIN or touch is
-# asked once, and the tunnel (which cannot prompt) rides on it. If the shared
-# connection is lost, the tunnel cannot re-authenticate by itself: it says so
-# and keeps trying; run `ssh HOST true` in another terminal to bring it back.
+# An er-* host is reached by ssh over SSM (ssm-ssh as ProxyCommand), which
+# needs AWS credentials: the script re-runs itself under withaws, so the AWS key
+# is in the environment for the first ssh, every reconnect of the tunnel and the
+# command (pool-web's ssh calls too): one YubiKey PIN + touch in all. SSH_MUX
+# (empty by default) adds ssh options, e.g. a shared connection for other hosts.
 #
 # With HOST empty the command runs as is (the local Docker test stack).
 set -euo pipefail
 
 host=${1:-}
+case "$host" in
+er-*)
+	if [ -z "${AWS_ACCESS_KEY_ID:-}${_WITHAWS:-}" ] && command -v withaws >/dev/null; then
+		_WITHAWS=1 exec withaws "$0" "$@"
+	fi
+	;;
+esac
 shift
 [ -n "$host" ] || exec "$@"
 
 nats_port=${TUNNEL_NATS_PORT:-14222}
 vm_port=${TUNNEL_VM_PORT:-18428}
 retry=${TUNNEL_RETRY:-5}
-mux=${SSH_MUX:--o ControlMaster=auto -o ControlPath=$HOME/.ssh/gorai-pool-%C -o ControlPersist=10m}
+mux=${SSH_MUX:-}
 
 open_port() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
@@ -38,7 +45,7 @@ for port in "$nats_port" "$vm_port"; do
 	fi
 done
 
-# Authenticate once, here, where ssh can prompt (PIN, touch).
+# Check the host answers before starting the tunnel loop.
 # shellcheck disable=SC2086 # mux is a list of options
 if ! ssh $mux -o ConnectTimeout=10 "$host" true; then
 	echo "ssh to $host failed" >&2
@@ -58,7 +65,7 @@ keep_tunnel() {
 		ssh_pid=$!
 		wait "$ssh_pid" || true
 		ssh_pid=
-		echo "via-tunnel: ssh tunnel to $host closed; reopening in ${retry}s (if it needs your YubiKey: ssh $host true, in another terminal)" >&2
+		echo "via-tunnel: ssh tunnel to $host closed; reopening in ${retry}s" >&2
 		sleep "$retry"
 	done
 }
