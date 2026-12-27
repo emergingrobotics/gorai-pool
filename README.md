@@ -219,6 +219,17 @@ every hour (`at_minute`) the `sampler` service takes a sample:
      latest reading, i.e. settled rather than priming values.
   4. Stop `Gorai`, then turn the heat pump back on if it was on before.
 
+**No-sample windows** (`no_sample_windows`, in `timezone`; `["20:00-08:00"]` in
+`robot.json`, none by default; Settings page, *Hourly sample*): no forced sample starts the
+pump there, scheduled or startup; each skipped hour sends a `sample_quiet` event instead. An
+observed sample (the pump already running) is still recorded, and `make sample-now` still
+samples. Air temperature does not depend on samples: the heat pump component reports
+`ambient_temp_c` every `poll_interval` (`heat_pump_ambient_temp_c`). `check-config` refuses
+windows that overlap a swimming window or the `preheat_max` before one (the thermostat acts
+only on a sample at most `max_sample_age` old), or a `timezone` other than the thermostat's.
+A one-day override (`make swim-today`) is not checked against them: a pre-heat for an early
+override window waits for the first sample after the no-sample window ends.
+
 **On robot start** (`sample_on_start`, default true) a sample is also taken as soon as
 both the pump and heat pump report fresh readings (waiting at most `startup_wait`, 10m),
 so a restart is not blind to the pool temperature until the next `at_minute`. It runs
@@ -248,7 +259,7 @@ Each sample is one message on `gorai.pool.sampler.data`, recorded as `sample_*`:
 | `pump_reading_after_s`, `heat_pump_reading_after_s`, `run_s` | Forced samples |
 
 Events on `gorai.pool.sampler.event`: `sample_started`, `sample_done`,
-`sample_incomplete`, `sample_skipped` (with `reason`), `sample_recovered`, and
+`sample_incomplete`, `sample_skipped` (with `reason`), `sample_quiet` (in `no_sample_windows`), `sample_recovered`, and
 **`heat_pump_restore_failed`**, which means the heat pump may have been left off.
 
 ```bash

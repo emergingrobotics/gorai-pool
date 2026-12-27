@@ -24,6 +24,10 @@
 // known right away instead of up to an hour later. It runs after any leftover
 // cleanup and is dropped if a scheduled or manual sample got there first.
 //
+// In no_sample_windows (daily, in timezone) no forced sample runs, scheduled
+// or startup: a sample_quiet event is sent instead. Observed samples and
+// sample_now still run there.
+//
 // Results go to gorai.<robot_id>.<name>.data (one message per sample) and
 // gorai.<robot_id>.<name>.event. Publishing {"command":"sample_now"} on
 // gorai.<robot_id>.<name>.command runs a sample immediately;
@@ -46,6 +50,8 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"github.com/emergingrobotics/gorai/pkg/registry"
+
+	"github.com/emergingrobotics/gorai-pool/internal/timewin"
 )
 
 func init() {
@@ -226,7 +232,8 @@ func (s *Sampler) Start(ctx context.Context) error {
 	}
 	s.subs = append(s.subs, sub)
 
-	s.logger.Info("sampler started", "program", s.cfg.program, "at_minute", s.cfg.atMinute, "sample_on_start", s.cfg.sampleOnStart, "enabled", s.cfg.enabled)
+	s.logger.Info("sampler started", "program", s.cfg.program, "at_minute", s.cfg.atMinute, "sample_on_start", s.cfg.sampleOnStart, "enabled", s.cfg.enabled,
+		"no_sample_windows", fmt.Sprint(s.cfg.noSample))
 	return nil
 }
 
@@ -287,6 +294,13 @@ func (s *Sampler) sample(ctx context.Context, trigger string) {
 	}
 	if !s.enabled.Load() {
 		s.skip(trigger, "disabled", nil)
+		return
+	}
+	if trigger != "manual" && s.quiet() {
+		// Its own kind, not a sample_skipped reason: the recorder counts
+		// events by kind, and the SamplesFailing alert needs to see it.
+		s.event("sample_quiet", map[string]any{"trigger": trigger})
+		s.logger.Info("sample skipped: no_sample_windows", "trigger", trigger)
 		return
 	}
 
@@ -580,6 +594,12 @@ func (s *Sampler) publishResult(r result) {
 	s.event(kind, map[string]any{"mode": r.mode, "trigger": r.trigger})
 	s.logger.Info("sample finished", "mode", r.mode, "ok", r.ok, "timed_out", r.timedOut, "error", r.err,
 		"pool_temp_c", out["pool_temp_c"], "run_s", out["run_s"])
+}
+
+// quiet reports whether now is in no_sample_windows.
+func (s *Sampler) quiet() bool {
+	lt := s.now().In(s.cfg.location)
+	return timewin.InAny(s.cfg.noSample, lt.Hour()*60+lt.Minute())
 }
 
 func (s *Sampler) skip(trigger, reason string, err error) {

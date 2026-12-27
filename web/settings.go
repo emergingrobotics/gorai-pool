@@ -128,6 +128,8 @@ var catalog = []*Setting{
 		Group: "Hourly sample", Page: "settings", Type: tDuration, Paths: []path{p("sampler.heat_pump_refresh")}, MinDur: 30 * time.Second},
 	{Key: "sample_on_start", Label: "Sample when the robot starts", Help: "Take a sample right after a restart instead of waiting for the hour.",
 		Group: "Hourly sample", Page: "settings", Type: tBool, Paths: []path{p("sampler.sample_on_start")}},
+	{Key: "no_sample_windows", Label: "No-sample windows", Help: "No hourly sample starts the pump in these windows (e.g. 20:00-08:00 overnight). Samples while the pump runs anyway, and Sample now, still happen; air temperature is logged all the time. They must stay clear of the swimming windows and the pre-heat before them.",
+		Group: "Hourly sample", Page: "settings", Type: tWindows, Paths: []path{p("sampler.no_sample_windows")}},
 
 	// Readings and timing.
 	{Key: "min_flow_time", Label: "Flow before a reading counts", Help: "While the pump runs, a pool temperature counts only after water has flowed this long.",
@@ -145,7 +147,7 @@ var catalog = []*Setting{
 	{Key: "heat_pump_poll", Label: "Heat pump polling", Help: "How often the heat pump is read from the Aqua Temp cloud.", Group: "Readings", Page: "settings", Type: tDuration,
 		Paths: []path{p("heat-pump.poll_interval")}, MinDur: 30 * time.Second, MaxDur: 10 * time.Minute},
 	{Key: "timezone", Label: "Time zone", Help: "The pool's local time, for every window and the daily filtration.", Group: "Readings", Page: "settings", Type: tTimezone,
-		Paths: []path{p("thermostat.timezone"), p("clock.timezone")}},
+		Paths: []path{p("thermostat.timezone"), p("clock.timezone"), p("sampler.timezone")}},
 }
 
 func settingByKey(k string) *Setting {

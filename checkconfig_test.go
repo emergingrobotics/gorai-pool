@@ -27,8 +27,17 @@ func TestCheckConfig(t *testing.T) {
 		"ptt":     strings.Replace(string(good), `"ptt_f": 88`, `"ptt_f": 300`, 1),
 		"maxwait": strings.Replace(string(good), `"max_wait": "8m"`, `"max_wait": "1h"`, 1),
 		"json":    "{",
+		// Pre-heat for a 14:00 window may start at 08:00 (preheat_max 6h).
+		"preheat overlap": strings.Replace(string(good), `"20:00-08:00"`, `"20:00-08:01"`, 1),
+		"swim overlap":    strings.Replace(string(good), `"20:00-08:00"`, `"17:59-08:00"`, 1),
+		"longer preheat":  strings.Replace(string(good), `"preheat_max": "6h"`, `"preheat_max": "6h30m"`, 1),
+		"timezone": strings.Replace(string(good), `"timezone": "America/Regina",
+        "enabled": true`, `"timezone": "UTC",
+        "enabled": true`, 1),
 	} {
-		if err := checkConfig(write(name+".json", bad)); err == nil {
+		if err := checkConfig(write(name+".json", bad)); err != nil {
+			t.Logf("%s: %v", name, err)
+		} else {
 			t.Errorf("%s: want an error", name)
 		}
 	}

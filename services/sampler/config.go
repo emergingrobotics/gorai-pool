@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/emergingrobotics/gorai-pool/internal/cfgval"
+	"github.com/emergingrobotics/gorai-pool/internal/timewin"
 )
 
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -42,6 +43,11 @@ type config struct {
 	// enabled false = hands-off: no forced samples (observed ones still are
 	// recorded, they command nothing).
 	enabled bool
+
+	// noSample: daily windows (in location) with no forced samples. Observed
+	// and manual ones still run.
+	noSample []timewin.Window
+	location *time.Location
 }
 
 func parseConfig(conf map[string]any) (*config, error) {
@@ -60,6 +66,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 		startupWait:     10 * time.Minute,
 		startupPoll:     15 * time.Second,
 		enabled:         true,
+		location:        time.Local,
 	}
 	for _, key := range []string{"robot_id", "namespace", "robot_name"} {
 		if s, _ := conf[key].(string); s != "" {
@@ -128,7 +135,28 @@ func parseConfig(conf map[string]any) (*config, error) {
 	if c.heatRefresh < 30*time.Second {
 		return nil, fmt.Errorf("heat_pump_refresh must be at least 30s (the heat pump's minimum poll interval)")
 	}
+	var err error
+	if c.noSample, err = timewin.Parse(conf["no_sample_windows"]); err != nil {
+		return nil, fmt.Errorf("no_sample_windows: %w", err)
+	}
+	if s, _ := conf["timezone"].(string); s != "" {
+		loc, err := time.LoadLocation(s)
+		if err != nil {
+			return nil, fmt.Errorf("timezone %q: %w", s, err)
+		}
+		c.location = loc
+	}
 	return c, nil
+}
+
+// NoSampleWindows reports, for a valid conf (a sampler's RDL attributes), its
+// no_sample_windows and the time zone they are in.
+func NoSampleWindows(conf map[string]any) ([]timewin.Window, *time.Location, error) {
+	c, err := parseConfig(conf)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.noSample, c.location, nil
 }
 
 // CheckConfig reports whether conf (a sampler's RDL attributes) is valid, with

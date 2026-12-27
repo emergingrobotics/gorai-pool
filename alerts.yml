@@ -55,6 +55,7 @@ groups:
           (max_over_time(sample_ok[150m]) < 1 or absent_over_time(sample_ok[150m]))
           and on() max(node_systemd_unit_state{name="gorai-pool.service",state="active"}) == 1
           and on() max(thermostat_enabled) == 1
+          unless on() increase(sample_events_total{kind="sample_quiet"}[90m]) > 0
         for: 10m
         labels: { severity: warning }
         annotations:

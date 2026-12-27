@@ -409,10 +409,10 @@ func (t *Thermostat) swimLocked(now time.Time) []window {
 // crossing midnight), clear of no_swim_windows, and a heat program to run.
 func (t *Thermostat) checkSwimToday(ws []window) error {
 	for _, w := range ws {
-		if w.end < w.start {
+		if w.End < w.Start {
 			return fmt.Errorf("%s crosses midnight; a one-day window must end the same day", w)
 		}
-		for m := w.start; m < w.end; m++ {
+		for m := w.Start; m < w.End; m++ {
 			if inAny(t.cfg.noSwim, m) {
 				return fmt.Errorf("%s overlaps no_swim_windows %v at %02d:%02d", w, t.cfg.noSwim, m/60, m%60)
 			}

@@ -61,7 +61,7 @@ func (t *Thermostat) nextWindowStartLocked(now time.Time) (time.Time, bool) {
 		day := lt.AddDate(0, 0, d)
 		var best time.Time
 		for _, w := range t.swimLocked(day) {
-			s := time.Date(day.Year(), day.Month(), day.Day(), w.start/60, w.start%60, 0, 0, t.cfg.location)
+			s := time.Date(day.Year(), day.Month(), day.Day(), w.Start/60, w.Start%60, 0, 0, t.cfg.location)
 			if s.After(now) && (best.IsZero() || s.Before(best)) {
 				best = s
 			}

@@ -58,6 +58,8 @@
         "heat_pump_refresh": "30s",
         "min_flow_time": "5m",
         "sample_on_start": true,
+        "no_sample_windows": ["20:00-08:00"],
+        "timezone": "America/Regina",
         "enabled": true
       }
     },

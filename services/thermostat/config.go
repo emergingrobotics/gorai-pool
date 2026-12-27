@@ -5,10 +5,10 @@ import (
 	"math"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/emergingrobotics/gorai-pool/internal/cfgval"
+	"github.com/emergingrobotics/gorai-pool/internal/timewin"
 )
 
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -54,77 +54,13 @@ type config struct {
 	enabled bool // false = hands-off: command no equipment, hold the heat pump off
 }
 
-// window is a daily time range in local time, [start, end) in minutes after
-// midnight; end < start crosses midnight.
-type window struct{ start, end int }
+// window is a daily time range in local time (see timewin).
+type window = timewin.Window
 
-func (w window) contains(minute int) bool {
-	if w.start < w.end {
-		return minute >= w.start && minute < w.end
-	}
-	return minute >= w.start || minute < w.end
-}
-
-func (w window) String() string {
-	return fmt.Sprintf("%02d:%02d-%02d:%02d", w.start/60, w.start%60, w.end/60, w.end%60)
-}
-
-func inAny(ws []window, minute int) bool {
-	for _, w := range ws {
-		if w.contains(minute) {
-			return true
-		}
-	}
-	return false
-}
+func inAny(ws []window, minute int) bool { return timewin.InAny(ws, minute) }
 
 // parseWindows reads "HH:MM-HH:MM" or a list of them.
-func parseWindows(v any) ([]window, error) {
-	var items []string
-	switch x := v.(type) {
-	case nil:
-		return nil, nil
-	case string:
-		if x == "" {
-			return nil, nil
-		}
-		items = strings.Split(x, ",")
-	case []any:
-		for _, e := range x {
-			s, ok := e.(string)
-			if !ok {
-				return nil, fmt.Errorf("%v is not a \"HH:MM-HH:MM\" string", e)
-			}
-			items = append(items, s)
-		}
-	case []string:
-		items = x
-	default:
-		return nil, fmt.Errorf("want \"HH:MM-HH:MM\" or a list of them")
-	}
-	var out []window
-	for _, it := range items {
-		a, b, ok := strings.Cut(strings.TrimSpace(it), "-")
-		if !ok {
-			return nil, fmt.Errorf("%q: want HH:MM-HH:MM", it)
-		}
-		start, err1 := clockMinute(a)
-		end, err2 := clockMinute(b)
-		if err1 != nil || err2 != nil || start == end {
-			return nil, fmt.Errorf("%q: want HH:MM-HH:MM with different start and end", it)
-		}
-		out = append(out, window{start, end})
-	}
-	return out, nil
-}
-
-func clockMinute(s string) (int, error) {
-	t, err := time.Parse("15:04", strings.TrimSpace(s))
-	if err != nil {
-		return 0, err
-	}
-	return t.Hour()*60 + t.Minute(), nil
-}
+func parseWindows(v any) ([]window, error) { return timewin.Parse(v) }
 
 func parseConfig(conf map[string]any) (*config, error) {
 	c := &config{
@@ -265,7 +201,7 @@ func parseConfig(conf map[string]any) (*config, error) {
 			}
 		}
 		for _, w := range c.filter {
-			if w.end < w.start {
+			if w.End < w.Start {
 				return nil, fmt.Errorf("filter_windows: %s crosses midnight; filtration is counted per day", w)
 			}
 		}
@@ -359,4 +295,23 @@ func fToC(f float64) float64 { return (f - 32) * 5 / 9 }
 func CheckConfig(conf map[string]any) error {
 	_, err := parseConfig(conf)
 	return err
+}
+
+// SampleNeeds reports, for a valid conf (a thermostat's RDL attributes), the
+// daily windows in which the thermostat acts on the pool temperature and so
+// needs fresh samples: every swimming window and, with preheat, the
+// preheat_max before each one. loc is the time zone they are in.
+func SampleNeeds(conf map[string]any) (needs []timewin.Window, loc *time.Location, err error) {
+	c, err := parseConfig(conf)
+	if err != nil {
+		return nil, nil, err
+	}
+	needs = append(needs, c.swim...)
+	if c.preheat && c.preheatMax >= time.Minute {
+		lead := int(c.preheatMax / time.Minute)
+		for _, w := range c.swim {
+			needs = append(needs, timewin.Window{Start: ((w.Start-lead)%1440 + 1440) % 1440, End: w.Start})
+		}
+	}
+	return needs, c.location, nil
 }

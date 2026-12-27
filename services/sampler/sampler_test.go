@@ -366,6 +366,8 @@ func TestConfigErrors(t *testing.T) {
 		"long settle":  {"program": "Gorai", "min_flow_time": "10m"},
 		"start flag":   {"program": "Gorai", "sample_on_start": "yes"},
 		"start wait":   {"program": "Gorai", "startup_wait": "5s"},
+		"no sample":    {"program": "Gorai", "no_sample_windows": []any{"20:00"}},
+		"timezone":     {"program": "Gorai", "timezone": "Mars/Olympus"},
 	} {
 		if _, err := parseConfig(conf); err == nil {
 			t.Errorf("%s: expected an error", name)
@@ -415,5 +417,80 @@ func TestDisabledStillRecordsObservedSample(t *testing.T) {
 	h.s.SampleOnce(context.Background(), "schedule")
 	if r := h.results.Wait(t, 1)[0]; r["mode"] != "observed" {
 		t.Fatalf("result = %v", r)
+	}
+}
+
+// around is a no_sample_windows value from now+from to now+to, in UTC.
+func around(from, to time.Duration) map[string]any {
+	now := time.Now().UTC()
+	f := func(d time.Duration) string { return now.Add(d).Format("15:04") }
+	return map[string]any{"timezone": "UTC", "no_sample_windows": []any{f(from) + "-" + f(to)}}
+}
+
+func TestNoSampleWindowSkipsScheduledAndStartup(t *testing.T) {
+	conf := around(-time.Hour, time.Hour)
+	conf["sample_on_start"] = true
+	h := newHarness(t, &world{heatOn: true, flows: true}, conf)
+	h.start(t)
+	if ev := h.events.Wait(t, 1)[0]; ev["kind"] != "sample_quiet" || ev["trigger"] != "startup" {
+		t.Fatalf("event = %v", ev)
+	}
+	h.s.SampleOnce(context.Background(), "schedule")
+	if ev := h.events.Wait(t, 2)[1]; ev["kind"] != "sample_quiet" || ev["trigger"] != "schedule" {
+		t.Fatalf("event = %v", ev)
+	}
+	if got := h.w.commands(); len(got) != 0 {
+		t.Fatalf("commands = %q, want none in no_sample_windows", got)
+	}
+	if n := h.results.Len(); n != 0 {
+		t.Errorf("%d results, want none", n)
+	}
+}
+
+func TestNoSampleWindowAllowsManual(t *testing.T) {
+	h := newHarness(t, &world{heatOn: false, flows: true}, around(-time.Hour, time.Hour))
+	h.start(t)
+	h.s.SampleOnce(context.Background(), "manual")
+	if r := h.results.Wait(t, 1)[0]; r["mode"] != "forced" || r["ok"] != true {
+		t.Fatalf("result = %v", r)
+	}
+}
+
+func TestNoSampleWindowStillRecordsObserved(t *testing.T) {
+	h := newHarness(t, &world{running: true}, around(-time.Hour, time.Hour))
+	h.start(t)
+	h.s.SampleOnce(context.Background(), "schedule")
+	if r := h.results.Wait(t, 1)[0]; r["mode"] != "observed" {
+		t.Fatalf("result = %v", r)
+	}
+}
+
+func TestOutsideNoSampleWindowSamples(t *testing.T) {
+	h := newHarness(t, &world{heatOn: false, flows: true}, around(time.Hour, 2*time.Hour))
+	h.start(t)
+	h.s.SampleOnce(context.Background(), "schedule")
+	if r := h.results.Wait(t, 1)[0]; r["mode"] != "forced" || r["ok"] != true {
+		t.Fatalf("result = %v", r)
+	}
+}
+
+// The window is in the configured time zone, not the host's.
+func TestNoSampleWindowTimezone(t *testing.T) {
+	c, err := parseConfig(map[string]any{"program": "Gorai", "timezone": "America/Regina", "no_sample_windows": []any{"20:00-08:00"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Sampler{cfg: c}
+	for utc, want := range map[string]bool{
+		"2026-12-28T01:59:00Z": false, // 19:59 in Regina
+		"2026-12-28T02:00:00Z": true,  // 20:00
+		"2026-12-28T13:59:00Z": true,  // 07:59
+		"2026-12-28T14:00:00Z": false, // 08:00
+	} {
+		at, _ := time.Parse(time.RFC3339, utc)
+		s.now = func() time.Time { return at }
+		if got := s.quiet(); got != want {
+			t.Errorf("quiet at %s = %v, want %v", utc, got, want)
+		}
 	}
 }
